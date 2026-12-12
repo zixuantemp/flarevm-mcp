@@ -71,6 +71,48 @@ ActiveStore only, are recorded in `C:\temp\mcp_netstate_fakenet.txt`, and are re
 `fakenet_stop`. Nothing you configured yourself is touched. The generated config sets
 `RedirectAllTraffic: Yes`; without it SYNs to foreign IPs are logged but never redirected.
 
+## Controlled egress (internet through the analyst host)
+
+The `egress_*` tools give the VM internet access that the analyst host fully controls. Nothing
+changes on the hypervisor: the VM keeps its host-only adapter and gets a default route and DNS
+pointing at the analyst host, which NATs it out of its own internet-facing interface.
+
+| Layer | What it does |
+|-------|--------------|
+| nftables (`table inet flarevm`) | Private/CGNAT/link-local/multicast destinations, IPv6, QUIC (UDP 443), DoT (853) and unsolicited inbound are always dropped. Every new connection and every drop is logged (`logs/conn.log`). Modes: `open`, `allowlist`, `cut` (kill switch, also kills open connections). VM → analyst-host services are closed except DNS. |
+| dnsmasq | Every DNS query from the VM, to any server, is redirected here and logged (`logs/dns.log`); `blockdomain` sinkholes to `0.0.0.0`. |
+| mitmweb (transparent) | TCP 80/443 is intercepted: decrypted (the mitmproxy CA is put in the VM's `LocalMachine\Root`), interceptable / editable / droppable in the web UI on `127.0.0.1:8082`, saved to `logs/flows.mitm`, one JSON line per flow in `logs/http.jsonl`. TLS keys go to `logs/sslkeylog.txt`. |
+| tcpdump | Full rotating capture of the VM (`logs/pcap/<session>/`, 100 MB × 50), WinRM excluded. Files belong to the server's user, so `egress_export_pcap` needs no privilege. |
+
+`egress_export_pcap` merges the ring, cuts a time window, applies an optional Wireshark display
+filter and (by default) embeds the proxy's TLS keys, so Wireshark shows intercepted HTTPS decrypted
+with no extra configuration. Exports land in `<data>/exports/` (an allowed download root), mode 0600.
+
+**Install once** (root-owned copies; the repo stays user-writable, so sudo never points into it):
+
+```bash
+sudo apt install nftables dnsmasq mitmproxy tcpdump conntrack tshark
+sudo scripts/egress/install-egress.sh <VM-IP> [user]
+```
+
+This installs `/usr/local/sbin/flarevm-egressctl` and `/usr/local/share/flarevm-egress/egress_addon.py`,
+writes `/etc/flarevm-egress.conf` (VM, user, optional GW/IN/OUT/DATA/ports, auto-detected when empty)
+and one sudoers rule, `<user> ALL=(root) NOPASSWD: /usr/local/sbin/flarevm-egressctl`. The helper
+re-validates every argument, refuses a config file that is not root-owned, and loads the filter
+table in `cut` mode before any accept rule exists (fail closed). Re-run the installer after
+changing anything under `scripts/egress/`.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `FLAREVM_EGRESS_CTL` | `/usr/local/sbin/flarevm-egressctl` | Helper path |
+| `FLAREVM_EGRESS_SUDO` | `true` | Run the helper with `sudo -n` |
+| `FLAREVM_EGRESS_CTL_TIMEOUT` | `60` | Seconds per helper call |
+
+Docker hosts: Docker sets the iptables FORWARD policy to DROP; the helper adds its two accept rules
+to `DOCKER-USER` (or `FORWARD` without Docker). Everything is runtime-only: after a reboot of either
+machine, run `egress_start` again. `egress_start` refuses while FakeNet is active on the VM; run
+`fakenet_stop` first (and `egress_stop` before `fakenet_start`).
+
 ## Hardening settings (1.2.0)
 
 All optional; defaults in `.env.example`.

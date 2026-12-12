@@ -26,6 +26,11 @@ Goals, and how each is met:
 
 ### Residual risks (be honest about these)
 
+- **Controlled egress is real internet access.** In `open` mode a sample reaches the internet
+  (through NAT, logged and captured, LAN/private ranges dropped). Use `allowlist` or `cut` when that
+  is not intended, and `egress_stop` when done. The sudoers rule lets the server's user change the
+  egress firewall without a password; the helper only accepts validated arguments.
+
 - **Hash checks run on the VM.** A sample that hooks `Get-FileHash` or PowerShell itself can lie. The
   manifest raises the bar; the snapshot revert is the real trust anchor. Revert before trusting results.
 - **The staging window is not zero.** Between `Move-Item` and `-File` execution a very fast local

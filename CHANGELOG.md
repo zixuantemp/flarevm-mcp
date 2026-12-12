@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — 2026-12-12 (controlled egress)
+
+### Added
+- **Controlled internet egress** through the analyst host: `egress_start`, `egress_stop`,
+  `egress_status`, `egress_rule`, `egress_logs`, `egress_export_pcap`. nftables filter + NAT
+  (LAN/private ranges, IPv6, QUIC, DoT, unsolicited inbound always dropped; open/allowlist/cut
+  modes; IP and domain block lists), dnsmasq DNS log/sinkhole, transparent mitmweb with TLS
+  decryption, and a rotating pcap. `egress_export_pcap` exports a time window / display filter as
+  pcapng with the TLS keys embedded. Privileged work is done by a root-owned helper
+  (`scripts/egress/flarevm-egressctl`, installed by `scripts/egress/install-egress.sh`) behind a
+  single NOPASSWD sudoers rule. VM changes (route, DNS, CA) are ActiveStore-only, recorded in
+  `C:\temp\mcp_netstate_egress.txt` and reverted by `egress_stop`.
+
 ## Unreleased — 2026-10-30 (FakeNet TCP diversion fix)
 
 ### Fixed

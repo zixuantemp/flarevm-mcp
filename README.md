@@ -8,7 +8,7 @@
 An [MCP](https://modelcontextprotocol.io/) server that lets an AI agent (Claude Code or any MCP
 client) drive an **isolated, air-gapped [FlareVM](https://github.com/mandiant/flare-vm)** from a
 Linux analyst host. Static triage, detonation with monitoring, unpacking, debugging, Frida and IDA
-Pro — 52 tools behind one interface, with the malware never leaving the VM.
+Pro — 61 tools behind one interface, with the malware never leaving the VM.
 
 ```
 Claude / MCP client ──stdio──▶ flarevm-mcp (Kali) ──WinRM 5985──▶ FlareVM (Windows, no network)
@@ -38,7 +38,7 @@ All settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 | Doc | What it covers |
 |-----|----------------|
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | Requirements, install paths (setup script · pip · Docker), preparing the VM, registering the MCP client, verifying |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable, `.env`, credentials, lab-network layout, FakeNet host protection |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable, `.env`, credentials, lab-network layout, FakeNet host protection, controlled egress |
 | [docs/USAGE.md](docs/USAGE.md) | Analysis workflows, the bundled prompts / resources / skills, safety rules |
 | [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 52 MCP tools |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptoms → causes → fixes |
@@ -47,7 +47,7 @@ All settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## MCP capabilities
 
-- **52 tools** — connection & transfer, static analysis, monitoring & detonation, FakeNet,
+- **61 tools** — connection & transfer, static analysis, monitoring & detonation, FakeNet, controlled internet egress with pcap export,
   memory/injection scanning, unpacking, x64dbg/WinDbg, Frida, IDA Pro, and composite workflows.
 - **5 prompts** — `triage_unknown_sample`, `behavioral_analysis`, `unpack_workflow`,
   `injection_hunt`, `persistence_audit_report`.

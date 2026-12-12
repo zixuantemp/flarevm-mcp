@@ -1,6 +1,6 @@
 # MCP tool reference
 
-All 55 tools exposed by `flarevm-mcp`, grouped by task. Generated from the tool registry by
+All 61 tools exposed by `flarevm-mcp`, grouped by task. Generated from the tool registry by
 `python -m flarevm_mcp.docs`; CI fails if this file is stale. Arguments are in each tool's JSON
 schema (`list_tools`). Paths on the VM are always Windows paths — escape backslashes in JSON.
 
@@ -47,6 +47,17 @@ schema (`list_tools`). Paths on the VM are always Windows paths — escape backs
 | `fakenet_start` | 120s | Start FakeNet-NG with WinRM-safe config (excludes management ports). |
 | `fakenet_stop` | 60s | Stop FakeNet-NG and retrieve captured logs. |
 | `wireshark_capture` | 120s | Start/stop packet capture with tshark. |
+
+## Controlled internet egress (via the analyst host)
+
+| Tool | Timeout | Purpose |
+|------|---------|---------|
+| `egress_start` | 180s | Give the VM CONTROLLED internet access through the analyst host. Host side: nftables (private/LAN ranges, IPv6, QUIC, DoT and unsolicited inbound always dropped; every new connection and drop logged), DNS via dnsmasq (logged, sinkhole list), TCP 80/443 through mitmweb (TLS decrypted, interceptable in the web UI, flows saved) and a full pcap ring. VM side: default route + DNS to the host and the mitmproxy CA in LocalMachine\Root (ActiveStore only, reverted by egress_stop). A detonated sample WILL reach the internet in mode open: use allowlist/cut to restrict. Refuses while FakeNet is active. |
+| `egress_stop` | 120s | Turn controlled egress off: remove the NAT/filter rules and stop the proxy, DNS and capture on the analyst host (the VM is offline again), then revert the route/DNS/CA that egress_start set on the VM. Logs, flows and pcaps are kept for egress_export_pcap. |
+| `egress_status` | 60s | State of the egress gateway (mode, intercept, services, block/allow lists, mitmweb UI) plus counters of logged connections, drops, DNS queries and HTTP flows. |
+| `egress_rule` | 60s | Change egress policy live: block/unblock or allow/disallow an IPv4 address or CIDR, blockdomain/unblockdomain (DNS sinkhole + HTTP 403 in the proxy, subdomains included), mode open\|allowlist\|cut (cut also kills open connections), intercept on\|off, hostaccess open\|closed (VM -> analyst-host services other than DNS). |
+| `egress_logs` | 60s | Tail the egress logs: conn (kernel log of every new connection and drop), dns (every query and answer), http (one JSON line per HTTP(S) flow from the proxy, incl. blocked and TLS failures such as pinning). Optional case-insensitive substring filter. |
+| `egress_export_pcap` | 600s | Export captured VM traffic as a pcapng under the egress data dir (an allowed download root). Default: the current capture session. Narrow with since_minutes or start/end (ISO-8601, local time if no offset) and a Wireshark display_filter. With decrypt_tls (default) the proxy's TLS keys are embedded, so Wireshark shows intercepted HTTPS decrypted. Returns path, sha256, packet count, IP conversations and the DNS/SNI/Host names seen. |
 
 ## Debuggers & GUI launchers
 
