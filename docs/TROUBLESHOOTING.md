@@ -57,9 +57,12 @@ smbclient "//$FLAREVM_HOST/KaliShare" -U xtemp -c ls
 or SMB traffic because `HostBlackList` got the wrong analyst IP. Set `KALI_IP` to the analyst
 address on the VM-facing interface and restart.
 
-**Sample shows no network activity** — FakeNet only diverts routed traffic. `fakenet_start`
-adds a dead default route on the VM for this; confirm on the VM with
-`Get-NetRoute -DestinationPrefix 0.0.0.0/0`. Also confirm FakeNet was started *before* detonation.
+**Sample shows no network activity / every TCP connect times out** — FakeNet only diverts
+packets the stack emits. `fakenet_start` adds a dead default route *and* a permanent ARP entry
+for it; confirm on the VM with `Get-NetRoute -DestinationPrefix 0.0.0.0/0` and
+`Get-NetNeighbor -IPAddress <gateway>` (state must be `Permanent`). A FakeNet pcap full of
+`ICMP host unreachable` from the VM to itself means the ARP entry is missing. Also confirm
+FakeNet was started *before* detonation.
 
 ## "Tool not found" on the VM
 

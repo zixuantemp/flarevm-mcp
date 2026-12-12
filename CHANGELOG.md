@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased — 2026-12-12 (egress firewall)
+
+### Added
+- **Egress firewall**: `fw_policy`, `fw_rule`, `fw_default`, `fw_test`, `fw_hits`. One policy
+  (`flarevm_mcp/fwpolicy.py`, stdlib only) shared by the MCP server, the mitmproxy addon and a
+  root-owned copy the helper compiles with; rules drop / reject / simulate / allow by CIDR, domain
+  (DNS, TLS SNI, HTTP Host), proto and ports; precedence drop/reject > simulate > allow > default.
+- **Suricata 8 inline** (NFQ, fail closed) on every VM packet, with name rules compiled from the
+  policy; **INetSim** on the gateway and fake HTTP(S) answers in mitmproxy for `simulate`.
+- `egress_start(profile=isolated|simulated|internet|keep)`; a new policy starts isolated.
+
+### Changed
+- `egress_rule` keeps only the live switches (`mode open|cut`, `intercept`, `hostaccess`);
+  addresses and domains are firewall rules. The `allowlist` mode is gone (use default `drop` + allow rules).
+- `fakenet_start` refuses while the egress gateway is up.
+- The CA is installed whenever egress starts (simulated HTTPS needs it even with intercept off).
+
+Verified live against the VM (scripts and outputs in the design notes): allowed/blocked/simulated
+names and addresses, hard-coded IPs, shared-CDN co-tenants, reject, live default switches, FakeNet
+guard, fail closed, revert, and no packet to simulated destinations on the uplink.
+
+## Unreleased — 2026-12-12 (controlled egress)
+
+### Added
+- **Controlled internet egress** through the analyst host: `egress_start`, `egress_stop`,
+  `egress_status`, `egress_rule`, `egress_logs`, `egress_export_pcap`. nftables filter + NAT
+  (LAN/private ranges, IPv6, QUIC, DoT, unsolicited inbound always dropped; open/allowlist/cut
+  modes; IP and domain block lists), dnsmasq DNS log/sinkhole, transparent mitmweb with TLS
+  decryption, and a rotating pcap. `egress_export_pcap` exports a time window / display filter as
+  pcapng with the TLS keys embedded. Privileged work is done by a root-owned helper
+  (`scripts/egress/flarevm-egressctl`, installed by `scripts/egress/install-egress.sh`) behind a
+  single NOPASSWD sudoers rule. VM changes (route, DNS, CA) are ActiveStore-only, recorded in
+  `C:\temp\mcp_netstate_egress.txt` and reverted by `egress_stop`.
+
+## Unreleased — 2026-10-30 (FakeNet TCP diversion fix)
+
+### Fixed
+- **FakeNet never diverted TCP.** Two independent causes, both verified with FakeNet's own pcap/console:
+  - The dead default route's next hop never answers ARP, so Windows dropped every SYN with a local
+    ICMP host-unreachable before WinDivert saw it. `fakenet_start` now also pins a permanent ARP entry
+    for the fake gateway (`02-00-5E-FA-CE-01`; frames die on the host-only switch if FakeNet is down).
+  - The generated config lacked `RedirectAllTraffic: Yes`, so SYNs to foreign IPs were logged but
+    never rewritten to the local listeners.
+- `fakenet_start` no longer adds a **persistent** route (`route -p`); a stale one survived into
+  snapshots. Route, ARP entry and DNS (pointed at the VM if unset) are ActiveStore-only, recorded in
+  `C:\temp\mcp_netstate_fakenet.txt`, and reverted by `fakenet_stop`.
+- Generated config sets `FixGateway/FixDNS/ModifyLocalDNS/StopDNSService: No` (FakeNet only undoes
+  these on clean exit; `fakenet_stop` kills it) and `DumpPackets: Yes`.
+- `fakenet_stop` now finds the pcap: the 32-bit FakeNet build's System32 CWD is redirected to
+  `C:\Windows\SysWOW64`. Network revert runs as a separate call, since one combined script exceeded
+  cmd's 8191-char limit under `-EncodedCommand`.
+
 ## 1.2.0 — 2026-08-28 (hardening release)
 
 Threat model: a sample running on FlareVM must not be able to compromise the

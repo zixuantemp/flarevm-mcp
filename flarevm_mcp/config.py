@@ -114,6 +114,11 @@ SNAPSHOT_CREATE_CMD = os.environ.get("FLAREVM_SNAPSHOT_CREATE_CMD") or None
 CLEAN_SNAPSHOT = os.environ.get("FLAREVM_CLEAN_SNAPSHOT", "clean")
 REQUIRE_CLEAN_SNAPSHOT = _env_bool("FLAREVM_REQUIRE_CLEAN_SNAPSHOT", True)
 
+# ── Controlled egress (scripts/egress/install-egress.sh) ─────────────────────
+EGRESS_CTL = os.environ.get("FLAREVM_EGRESS_CTL", "/usr/local/sbin/flarevm-egressctl")
+EGRESS_SUDO = _env_bool("FLAREVM_EGRESS_SUDO", True)   # run the helper via `sudo -n`
+EGRESS_CTL_TIMEOUT = _env_int("FLAREVM_EGRESS_CTL_TIMEOUT", 60)
+
 # ── Guest-side services ──────────────────────────────────────────────────────
 IDA_MCP_PORT = _env_int("IDA_MCP_PORT", 13337)
 WINDBG_MCP_PORT = _env_int("WINDBG_MCP_PORT", 13338)

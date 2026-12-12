@@ -1,6 +1,6 @@
 # MCP tool reference
 
-All 55 tools exposed by `flarevm-mcp`, grouped by task. Generated from the tool registry by
+All 66 tools exposed by `flarevm-mcp`, grouped by task. Generated from the tool registry by
 `python -m flarevm_mcp.docs`; CI fails if this file is stale. Arguments are in each tool's JSON
 schema (`list_tools`). Paths on the VM are always Windows paths — escape backslashes in JSON.
 
@@ -47,6 +47,27 @@ schema (`list_tools`). Paths on the VM are always Windows paths — escape backs
 | `fakenet_start` | 120s | Start FakeNet-NG with WinRM-safe config (excludes management ports). |
 | `fakenet_stop` | 60s | Stop FakeNet-NG and retrieve captured logs. |
 | `wireshark_capture` | 120s | Start/stop packet capture with tshark. |
+
+## Controlled network for the VM (via the analyst host)
+
+| Tool | Timeout | Purpose |
+|------|---------|---------|
+| `egress_start` | 300s | Bring up the controlled, firewalled network for the VM through the analyst host. Always: private/LAN ranges, IPv6, QUIC, DoT and unsolicited inbound dropped; every packet through Suricata inline (fail closed: if it stops, the VM is offline); DNS via dnsmasq; full pcap. The firewall policy (fw_* tools) decides each new connection: drop, reject, simulate (fake services: mitmweb for HTTP(S), INetSim for the rest) or allow (real internet). profile sets the policy default: isolated=drop, simulated=simulate, internet=allow, keep=leave as stored (a new policy starts as isolated). With profile internet a detonated sample WILL reach the internet. VM side: route + DNS to the host and the mitmproxy CA (ActiveStore only, reverted by egress_stop). Refuses while FakeNet is active. |
+| `egress_stop` | 120s | Turn controlled egress off: remove the NAT/filter rules and stop the proxy, DNS and capture on the analyst host (the VM is offline again), then revert the route/DNS/CA that egress_start set on the VM. Logs, flows and pcaps are kept for egress_export_pcap. |
+| `egress_status` | 60s | State of the egress gateway (mode, intercept, services incl. Suricata and INetSim, the applied firewall policy, mitmweb UI) plus counters of logged connections, drops, DNS queries and HTTP flows. |
+| `egress_rule` | 60s | Live switches: mode open\|cut (cut = kill switch, overrides the firewall policy and also kills open connections), intercept on\|off (allowed 80/443 through mitmproxy), hostaccess open\|closed (VM -> analyst-host services other than DNS). Destinations are managed with fw_rule. |
+| `egress_logs` | 60s | Tail the egress logs: conn (kernel log of every new connection and drop), dns (every query and answer), http (one JSON line per HTTP(S) flow from the proxy, incl. blocked and TLS failures such as pinning). Optional case-insensitive substring filter. |
+| `egress_export_pcap` | 600s | Export captured VM traffic as a pcapng under the egress data dir (an allowed download root). Default: the current capture session. Narrow with since_minutes or start/end (ISO-8601, local time if no offset) and a Wireshark display_filter. With decrypt_tls (default) the proxy's TLS keys are embedded, so Wireshark shows intercepted HTTPS decrypted. Returns path, sha256, packet count, IP conversations and the DNS/SNI/Host names seen. |
+
+## Egress firewall policy
+
+| Tool | Timeout | Purpose |
+|------|---------|---------|
+| `fw_policy` | 120s | Get, replace or reset the whole egress firewall policy {default, rules[]}. Precedence is by action, not order: drop/reject > simulate > allow > the default. Domains are enforced in DNS, TLS SNI and HTTP Host; addresses in nftables. default: drop \| reject \| simulate \| allow. reset = default drop, no rules (isolated). |
+| `fw_rule` | 120s | Add, replace or remove one egress firewall rule. Precedence is by action, not order: drop/reject > simulate > allow > the default. Domains are enforced in DNS, TLS SNI and HTTP Host; addresses in nftables. simulate sends the traffic to local fakes (HTTP(S) answered by mitmproxy, other ports by INetSim) and never to the internet. |
+| `fw_default` | 120s | Set what happens to connections no rule matches: drop (isolated), reject (fast refusal), simulate (fake services) or allow (real internet). |
+| `fw_test` | 60s | Dry run: what would the stored policy do with a new connection to this destination? Give a domain and/or an IPv4 address, plus proto/port. Shows the deciding rule and which layers enforce it. |
+| `fw_hits` | 60s | How often each firewall rule fired: nftables new-connection counters per rule (they restart whenever the policy is re-applied), Suricata name-rule alerts and mitmproxy decisions (simulated / blocked HTTP(S)), both since egress started logging. |
 
 ## Debuggers & GUI launchers
 

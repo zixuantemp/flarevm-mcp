@@ -42,8 +42,11 @@ jobs:
           config._load_dotenv(path)
           assert os.environ["FLAREVM_HOST"] == "10.0.0.9" and os.environ["FLAREVM_SMB_SHARE"] == "FromEnv"
           import glob
+          # The RFC 1918 block definitions themselves are allowed (the firewall must refuse rules that
+          # would open the LAN); any other private address in the package is a hard-coded lab IP.
+          rfc1918 = re.compile(r"\b(?:10\.0\.0\.0/8|172\.16\.0\.0/12|192\.168\.0\.0/16)\b")
           for fn in glob.glob("flarevm_mcp/**/*.py", recursive=True):
-              hits = re.findall(r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b", open(fn).read())
+              hits = re.findall(r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b", rfc1918.sub("", open(fn).read()))
               assert not hits, (fn, hits)
           print("configuration contract OK")
           PY

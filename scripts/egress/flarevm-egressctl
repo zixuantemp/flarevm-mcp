@@ -1,0 +1,426 @@
+#!/bin/bash
+# flarevm-egressctl — controlled, firewalled network for the FlareVM through the analyst host.
+#
+# Installed root-owned at /usr/local/sbin/flarevm-egressctl by install-egress.sh, and run by
+# flarevm-mcp via `sudo -n` (one NOPASSWD sudoers rule for this exact path). Every argument is
+# validated here because it may come from an MCP client; the firewall policy is validated and
+# compiled by a root-owned copy of fwpolicy.py (python3 -I), never by code the caller can change.
+#
+#   VM --eth(IN)--> nft `inet flarevm` --NAT--> eth(OUT) --> internet
+#     baseline (always): private/LAN, IPv6, QUIC, DoT, unsolicited inbound dropped
+#     fw chain (nat prerouting, once per new connection): the compiled policy — drop / reject /
+#        simulate (-> mitmweb for 80/443, INetSim for other ports) / allow
+#     DNS (any destination)  -> dnsmasq on GW:53 (policy names: NXDOMAIN / fake IP / resolve+nftset)
+#     every VM packet        -> Suricata inline (NFQ, fail closed): TLS SNI / HTTP Host rules, eve.json
+#     TCP 80/443 (intercept) -> mitmweb transparent (decrypt, interactive, simulated answers)
+#     capture                -> tcpdump ring (pcap), kernel log "FLAREVM " (conn.log)
+#
+# Settings: /etc/flarevm-egress.conf (root-owned, sourced). Runtime state: /run/flarevm-egress.
+# Logs/captures and the policy file: $DATA (owned by RUNAS). Nothing persists across a reboot.
+set -uo pipefail
+umask 022
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CONF=/etc/flarevm-egress.conf
+VM=""; GW=""; IN=""; OUT=""; RUNAS="kali"; DATA=""; ADDON=""; SHARE=/usr/local/share/flarevm-egress
+MITM_PORT=18080; WEB_PORT=8082; UPSTREAM_DNS="1.1.1.1 8.8.8.8"
+PCAP_RING_MB=100; PCAP_RING_FILES=50; EXCLUDE_PORTS="5985 5986"
+MGMT_PORTS="139 445 5985 5986"            # never queued to Suricata (WinRM / SMB management)
+SURICATA_SRC=/etc/suricata/suricata.yaml; EXTRA_RULES=""; INETSIM=yes
+
+die() { echo "ERROR: $*" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die "must run as root (sudo -n $0)"
+if [ -e "$CONF" ]; then
+  [ "$(stat -c %u "$CONF")" = 0 ] || die "$CONF must be owned by root"
+  case "$(stat -c %A "$CONF")" in ?????w????|????????w?) die "$CONF must not be group/world-writable";; esac
+  # shellcheck disable=SC1090
+  . "$CONF"
+fi
+
+re_ip='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+re_if='^[A-Za-z0-9_.-]{1,15}$'
+valid_ip() { [[ $1 =~ $re_ip ]] || return 1; local IFS=. o; for o in $1; do [ "$o" -le 255 ] || return 1; done; }
+
+[ -n "$VM" ] || die "VM is not set in $CONF"
+valid_ip "$VM" || die "bad VM address"
+[ -n "$GW" ] || GW=$(ip -o route get "$VM" 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+valid_ip "$GW" || die "cannot determine the gateway address facing $VM (set GW)"
+[ -n "$IN" ] || IN=$(ip -o -4 addr show | awk -v gw="$GW" '{split($4,a,"/"); if (a[1]==gw) print $2}' | head -1)
+[ -n "$OUT" ] || OUT=$(ip -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+[[ $IN =~ $re_if && $OUT =~ $re_if ]] || die "cannot determine interfaces (IN=$IN OUT=$OUT)"
+[ "$IN" != "$OUT" ] || die "VM-facing and internet-facing interface are the same ($IN)"
+id "$RUNAS" >/dev/null 2>&1 || die "RUNAS user $RUNAS does not exist"
+[ -n "$DATA" ] || DATA="$(getent passwd "$RUNAS" | cut -d: -f6)/Desktop/analysis/flarevm-egress"
+[ -n "$ADDON" ] || ADDON="$SHARE/egress_addon.py"
+FWPOLICY="$SHARE/fwpolicy.py"
+RUN=/run/flarevm-egress
+POL=$RUN/policy
+LOG=$DATA/logs
+SURI_LOG=$LOG/suricata
+POLICY_FILE=$DATA/policy.json
+mkdir -p "$RUN" "$POL"; chmod 755 "$RUN" "$POL"
+
+as_user() { runuser -u "$RUNAS" -- "$@"; }
+py() { /usr/bin/python3 -I "$FWPOLICY" "$@"; }
+
+# ---------------------------------------------------------------- processes
+# Pipelines run in their own session; the PGID is stored so the whole pipeline can be stopped.
+svc_alive() { [ -f "$RUN/$1.pgid" ] && kill -0 -- "-$(cat "$RUN/$1.pgid")" 2>/dev/null; }
+svc_stop()  { svc_alive "$1" && kill -TERM -- "-$(cat "$RUN/$1.pgid")" 2>/dev/null; rm -f "$RUN/$1.pgid"; }
+svc_start() { local name=$1; shift; svc_stop "$name"; setsid bash -c "$*" </dev/null >/dev/null 2>&1 & echo $! > "$RUN/$name.pgid"; }
+# Daemons that write their own pidfile.
+pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+pid_stop()  { if pid_alive "$1"; then local p; p=$(cat "$1"); kill -TERM "$p" 2>/dev/null
+                for _ in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done; fi; rm -f "$1"; }
+
+# ---------------------------------------------------------------- nftables
+nft_load() {
+  local mgmt; mgmt=$(echo "$MGMT_PORTS" | tr ' ' ',')
+  nft -f - <<EOF
+table inet flarevm
+delete table inet flarevm
+table inet flarevm {
+	set private4 {
+		type ipv4_addr; flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+			     172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }
+	}
+	set mgmt_ports { type inet_service; elements = { $mgmt } }
+
+	# ---- Suricata inline (filled by queue_on once Suricata runs; fail closed: no bypass)
+	chain q_pre {
+		type filter hook prerouting priority -160; policy accept;
+	}
+	chain q_post {
+		type filter hook postrouting priority 110; policy accept;
+	}
+
+	# ---- baseline (filter, before NAT): what no policy can open
+	chain pre_filter {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "$IN" ip saddr $VM jump vm_out
+		iifname "$IN" meta nfproto ipv6 ip6 daddr != fe80::/10 limit rate 5/second log prefix "FLAREVM DROP ipv6 " drop
+	}
+	chain vm_out {
+		jump mode
+		ct state != new return
+		ip daddr $GW return
+		fib daddr type { broadcast, multicast } return
+		meta l4proto { tcp, udp } th dport 53 log prefix "FLAREVM NEW dns " return
+		th dport 853 log prefix "FLAREVM DROP dot " drop
+		udp dport 443 log prefix "FLAREVM DROP quic " drop
+		ip daddr @private4 log prefix "FLAREVM DROP private " drop
+	}
+	chain mode { }
+
+	# ---- policy (nat, first packet of each new connection only)
+	chain pre_fw {
+		type nat hook prerouting priority dstnat - 10; policy accept;
+		iifname "$IN" ip saddr $VM jump fw
+	}
+	chain fw { }
+
+	# ---- DNS to dnsmasq, optional interception of 80/443 for allowed traffic
+	chain pre_nat {
+		type nat hook prerouting priority dstnat - 5; policy accept;
+		iifname "$IN" ip saddr $VM jump vm_nat
+	}
+	chain vm_nat {
+		meta l4proto { tcp, udp } th dport 53 redirect to :53
+		ip daddr $GW return
+		ct mark and 0x00000f00 == 0x00000500 return            # policy said reject: no interception
+		jump intercept
+	}
+	chain intercept { }
+	chain post_nat {
+		type nat hook postrouting priority srcnat - 5; policy accept;
+		oifname "$OUT" ip saddr $VM masquerade
+	}
+
+	chain vm_forward {
+		type filter hook forward priority filter - 5; policy accept;
+		# reject decisions of the fw chain (a reject in prerouting sends no reset)
+		iifname "$IN" ip saddr $VM ct mark and 0x00000f00 == 0x00000500 meta l4proto tcp reject with tcp reset
+		iifname "$IN" ip saddr $VM ct mark and 0x00000f00 == 0x00000500 reject with icmpx admin-prohibited
+		iifname "$IN" meta nfproto ipv6 drop
+		iifname "$IN" ip saddr $VM oifname != "$OUT" log prefix "FLAREVM DROP iface " drop
+		iifname "$IN" ip saddr != $VM log prefix "FLAREVM DROP spoof " drop
+		oifname "$IN" ip daddr $VM ct state established,related accept
+		oifname "$IN" ip daddr $VM limit rate 5/second log prefix "FLAREVM DROP inbound " drop
+		oifname "$IN" ip daddr $VM drop
+	}
+
+	chain vm_input {
+		type filter hook input priority filter - 5; policy accept;
+		iifname "$IN" ip saddr $VM jump vm_host
+	}
+	chain vm_host {
+		ct state established,related accept
+		ct status dnat accept
+		meta l4proto icmp accept
+		meta l4proto { tcp, udp } th dport 53 accept
+		jump host_policy
+	}
+	chain host_policy { }
+}
+EOF
+}
+
+queue_on() {
+  nft add rule inet flarevm q_pre iifname "$IN" ip saddr "$VM" th sport @mgmt_ports return
+  nft add rule inet flarevm q_pre iifname "$IN" ip saddr "$VM" th dport @mgmt_ports return
+  nft add rule inet flarevm q_pre iifname "$IN" ip saddr "$VM" meta l4proto '{ tcp, udp, icmp }' queue to 0
+  nft add rule inet flarevm q_post oifname "$IN" ip daddr "$VM" th sport @mgmt_ports return
+  nft add rule inet flarevm q_post oifname "$IN" ip daddr "$VM" th dport @mgmt_ports return
+  # Resets / ICMP errors the firewall itself sends for a reject decision: queued, they never reached the
+  # wire (verified live), and they are our own verdict, not VM traffic.
+  nft add rule inet flarevm q_post oifname "$IN" ip daddr "$VM" ct mark and 0x00000f00 == 0x00000500 return
+  nft add rule inet flarevm q_post oifname "$IN" ip daddr "$VM" meta l4proto '{ tcp, udp, icmp }' queue to 0
+}
+
+# Docker (and some setups) set the iptables FORWARD policy to DROP; an nft accept does not override
+# that, so forwarded VM flows also need an ACCEPT in DOCKER-USER (or FORWARD).
+fw_chain() { iptables -S DOCKER-USER >/dev/null 2>&1 && echo DOCKER-USER || echo FORWARD; }
+fw_rules() { # -I | -D
+  local c; c=$(fw_chain)
+  iptables "$1" "$c" -i "$IN" -o "$OUT" -s "$VM" -m comment --comment flarevm-egress -j ACCEPT 2>/dev/null
+  iptables "$1" "$c" -i "$OUT" -o "$IN" -d "$VM" -m conntrack --ctstate ESTABLISHED,RELATED \
+           -m comment --comment flarevm-egress -j ACCEPT 2>/dev/null
+}
+fw_clear() { local i; for i in 1 2 3 4; do fw_rules -D || true; done; }
+
+loaded() { nft list table inet flarevm >/dev/null 2>&1; }
+need_up() { loaded || die "egress is down (run: up)"; }
+
+set_mode() {
+  nft flush chain inet flarevm mode
+  case "$1" in
+    open) ;;
+    cut)
+      nft add rule inet flarevm mode ip daddr "$GW" ct state established,related return
+      nft add rule inet flarevm mode limit rate 5/second log prefix '"FLAREVM DROP cut "'
+      nft add rule inet flarevm mode drop ;;
+    *) die "mode must be open|cut" ;;
+  esac
+  echo "$1" > "$RUN/mode"
+  [ "$1" = open ] || conntrack -D -s "$VM" >/dev/null 2>&1 || true   # also kill open connections
+}
+
+set_intercept() {
+  nft flush chain inet flarevm intercept
+  case "$1" in
+    on)  nft add rule inet flarevm intercept tcp dport '{ 80, 443 }' redirect to ":$MITM_PORT" ;;
+    off) ;;
+    *) die "intercept must be on|off" ;;
+  esac
+  echo "$1" > "$RUN/intercept"
+}
+
+set_host() {
+  nft flush chain inet flarevm host_policy
+  case "$1" in
+    open)   nft add rule inet flarevm host_policy log prefix '"FLAREVM HOST "' accept ;;
+    closed) nft add rule inet flarevm host_policy limit rate 5/second log prefix '"FLAREVM DROP host "'
+            nft add rule inet flarevm host_policy drop ;;
+    *) die "hostaccess must be open|closed" ;;
+  esac
+  echo "$1" > "$RUN/host"
+}
+
+# ---------------------------------------------------------------- policy
+ensure_policy() {
+  if [ ! -e "$POLICY_FILE" ]; then
+    as_user bash -c "umask 077; printf '%s\n' '{\"version\": 1, \"default\": \"drop\", \"rules\": []}' > '$POLICY_FILE'"
+  fi
+  local real; real=$(readlink -f "$POLICY_FILE")
+  [ "$real" = "$POLICY_FILE" ] && [ -f "$real" ] || die "policy file must be a regular file at $POLICY_FILE (no symlinks)"
+  [ "$(stat -c %U "$real")" = "$RUNAS" ] || die "policy file must be owned by $RUNAS"
+}
+
+compile_policy() {
+  ensure_policy
+  local tmp="$POL.new"
+  rm -rf "$tmp"
+  py compile --policy "$POLICY_FILE" --out "$tmp" --gw "$GW" --mitm-port "$MITM_PORT" \
+     --upstream "$UPSTREAM_DNS" >/dev/null || { rm -rf "$tmp"; die "policy not applied (see error above)"; }
+  chmod 755 "$tmp"; chmod 644 "$tmp"/*
+  rm -rf "$POL.old"; mv "$POL" "$POL.old" 2>/dev/null; mv "$tmp" "$POL"; rm -rf "$POL.old"
+}
+
+apply_fw() {
+  nft -f "$POL/fw.nft" || die "nft rejected the compiled policy"
+  local keep s
+  keep=" $(py_sets) "
+  for s in $(nft list sets table inet flarevm 2>/dev/null | sed -n 's/^\s*set \(fwd_[a-z0-9_]*\) {.*/\1/p'); do
+    [[ $keep == *" $s "* ]] || nft delete set inet flarevm "$s" 2>/dev/null
+  done
+}
+py_sets() { /usr/bin/python3 -I -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["sets"]))' "$POL/applied.json"; }
+
+# ---------------------------------------------------------------- services
+start_dns() {
+  svc_start dnsmasq "dnsmasq -k --listen-address=$GW --bind-interfaces --port=53 --no-resolv --no-hosts \
+    --cache-size=0 --log-queries=extra --log-facility=- --pid-file= \
+    --conf-file=$POL/dnsmasq-policy.conf 2>&1 | runuser -u $RUNAS -- tee -a $LOG/dns.log"
+}
+
+start_mitm() {
+  as_user mkdir -p "$DATA/mitm"
+  [ -s "$DATA/mitm/web_password" ] || as_user bash -c "umask 077; head -c 18 /dev/urandom | base64 | tr -d '/+=' > '$DATA/mitm/web_password'"
+  svc_start mitm "cd $DATA && runuser -u $RUNAS -- env MITMPROXY_SSLKEYLOGFILE=$LOG/sslkeylog.txt \
+    FLAREVM_EGRESS_DATA=$DATA FLAREVM_EGRESS_POLICY=$POL/applied.json FLAREVM_FWPOLICY_DIR=$SHARE \
+    mitmweb --mode transparent --listen-host $GW --listen-port $MITM_PORT \
+    --web-host 127.0.0.1 --web-port $WEB_PORT --set web_open_browser=false \
+    --set web_password=\$(cat $DATA/mitm/web_password) --set confdir=$DATA/mitm \
+    --set connection_strategy=lazy --save-stream-file +$LOG/flows.mitm -s $ADDON >>$LOG/mitmweb.log 2>&1"
+}
+
+start_inetsim() {
+  [ "$INETSIM" = yes ] || return 0
+  command -v inetsim >/dev/null || die "inetsim not installed (set INETSIM=no in $CONF to run without simulation)"
+  local u d
+  u=$(id -un inetsim 2>/dev/null || echo nobody)
+  mkdir -p /var/log/flarevm-inetsim /var/lib/flarevm-inetsim
+  chown "$u": /var/log/flarevm-inetsim /var/lib/flarevm-inetsim
+  { echo "# generated by flarevm-egressctl: everything except DNS/HTTP(S), which dnsmasq/mitmweb handle"
+    for d in smtp smtps pop3 pop3s ftp ftps tftp irc ntp finger ident syslog time_tcp time_udp \
+             daytime_tcp daytime_udp echo_tcp echo_udp discard_tcp discard_udp quotd_tcp quotd_udp \
+             chargen_tcp chargen_udp dummy_tcp dummy_udp; do echo "start_service $d"; done
+    echo "create_reports yes"
+  } > "$RUN/inetsim.conf"
+  pid_stop "$RUN/inetsim.pid"
+  setsid inetsim --config="$RUN/inetsim.conf" --bind-address="$GW" --log-dir=/var/log/flarevm-inetsim \
+    --report-dir=/var/lib/flarevm-inetsim --pidfile="$RUN/inetsim.pid" </dev/null >"$RUN/inetsim.console" 2>&1 &
+  for _ in $(seq 1 20); do ss -lnt "src $GW" 2>/dev/null | grep -q ":25 " && return 0; sleep 0.5; done
+  die "INetSim did not start (see $RUN/inetsim.console)"
+}
+
+start_suricata() {
+  command -v suricata >/dev/null || die "suricata not installed"
+  as_user mkdir -p "$SURI_LOG"
+  local extra="" f
+  for f in $EXTRA_RULES; do [ -r "$f" ] && extra="$extra $f"; done
+  py suricata-yaml --src "$SURICATA_SRC" --out "$RUN/suricata.yaml" --vm "$VM" --logdir "$SURI_LOG" \
+     --rules "$POL/policy.rules" --extra-rules "$extra" --socket "$SURI_LOG/suricata.sock" \
+     || die "could not generate the Suricata config"
+  pid_stop "$RUN/suricata.pid"
+  as_user bash -c ": > '$SURI_LOG/suricata.log'"
+  suricata -c "$RUN/suricata.yaml" -q 0 --user "$RUNAS" --group "$(id -gn "$RUNAS")" -D \
+    --pidfile "$RUN/suricata.pid" >/dev/null 2>&1 || die "suricata failed to start"
+  for _ in $(seq 1 180); do
+    grep -q "Engine started" "$SURI_LOG/suricata.log" 2>/dev/null && return 0
+    pid_alive "$RUN/suricata.pid" || break
+    sleep 1
+  done
+  die "Suricata did not reach 'Engine started' (see $SURI_LOG/suricata.log)"
+}
+
+reload_suricata_rules() {
+  pid_alive "$RUN/suricata.pid" || return 0
+  suricatasc -c reload-rules "$SURI_LOG/suricata.sock" >/dev/null 2>&1 \
+    || die "Suricata did not accept the new rules (see $SURI_LOG/suricata.log)"
+}
+
+start_capture() {
+  local sess excl="" p
+  sess=$(date +%Y%m%d-%H%M%S)
+  for p in $EXCLUDE_PORTS; do [[ $p =~ ^[0-9]+$ ]] && excl="$excl or tcp port $p"; done
+  excl=${excl# or }
+  as_user mkdir -p "$LOG/pcap/$sess"
+  echo "$LOG/pcap/$sess" > "$RUN/pcap_session"
+  svc_start tcpdump "tcpdump -i $IN -n -U -s 0 -C $PCAP_RING_MB -W $PCAP_RING_FILES -Z $RUNAS \
+    -w $LOG/pcap/$sess/flarevm.pcap 'host $VM${excl:+ and not ($excl)}' 2>>$LOG/tcpdump.log"
+  svc_start klog "journalctl -k -f -n 0 -g 'FLAREVM ' -o short-iso | runuser -u $RUNAS -- tee -a $LOG/conn.log"
+}
+
+apply_policy() {   # compile + atomically swap the nft chain + DNS + Suricata rules
+  compile_policy
+  if loaded; then
+    apply_fw
+    svc_alive dnsmasq && start_dns
+    reload_suricata_rules
+  fi
+}
+
+status() {
+  echo "state=$(loaded && echo up || echo down)"
+  echo "vm=$VM"; echo "gateway=$GW"; echo "vm_iface=$IN"; echo "out_iface=$OUT"
+  echo "mode=$(cat "$RUN/mode" 2>/dev/null || echo -)"
+  echo "intercept=$(cat "$RUN/intercept" 2>/dev/null || echo -)"
+  echo "hostaccess=$(cat "$RUN/host" 2>/dev/null || echo -)"
+  local s; for s in dnsmasq mitm tcpdump klog; do echo "svc_$s=$(svc_alive $s && echo running || echo stopped)"; done
+  echo "svc_suricata=$(pid_alive "$RUN/suricata.pid" && echo running || echo stopped)"
+  echo "svc_inetsim=$(pid_alive "$RUN/inetsim.pid" && echo running || echo stopped)"
+  echo "data=$DATA"; echo "pcap_session=$(cat "$RUN/pcap_session" 2>/dev/null || echo -)"
+  echo "policy_file=$POLICY_FILE"; echo "policy_applied=$POL/applied.json"
+  echo "suricata_eve=$SURI_LOG/eve.json"
+  echo "mitm_ui=http://127.0.0.1:$WEB_PORT"; echo "mitm_password_file=$DATA/mitm/web_password"
+  echo "mitm_ca=$DATA/mitm/mitmproxy-ca-cert.pem"
+}
+
+hits() {
+  need_up
+  nft -j list chain inet flarevm fw | /usr/bin/python3 -I -c '
+import json, sys, collections
+c = collections.Counter()
+for item in json.load(sys.stdin)["nftables"]:
+    r = item.get("rule")
+    if not r or not str(r.get("comment", "")).startswith("fw:"):
+        continue
+    for e in r["expr"]:
+        if "counter" in e:
+            c[r["comment"][3:]] += e["counter"]["packets"]
+            break
+for k, v in sorted(c.items()):
+    print("hit_{}={}".format(k, v))'
+}
+
+cmd=${1:-}; arg=${2:-}
+case "$cmd" in
+  up)
+    icpt=${2:-on}
+    [[ $icpt =~ ^(on|off)$ ]] || die "intercept must be on|off"
+    for t in nft iptables dnsmasq mitmweb tcpdump conntrack suricata suricatasc; do command -v $t >/dev/null || die "$t not installed"; done
+    [ -r "$ADDON" ] && [ -r "$FWPOLICY" ] || die "helper files missing in $SHARE (re-run install-egress.sh)"
+    as_user mkdir -p "$LOG/pcap" "$DATA/exports"
+    compile_policy
+    sysctl -qw net.ipv4.ip_forward=1
+    # Fail closed: the filter table loads in cut mode; NAT accepts and the queue come after.
+    nft_load || die "nft load failed"
+    set_mode cut; set_host closed; set_intercept "$icpt"
+    apply_fw
+    fw_clear; fw_rules -I
+    start_suricata
+    queue_on
+    start_dns; start_inetsim; start_mitm; start_capture
+    sleep 1
+    set_mode open
+    status ;;
+  down)
+    set_mode cut 2>/dev/null
+    fw_clear
+    nft delete table inet flarevm 2>/dev/null
+    for s in mitm dnsmasq tcpdump klog; do svc_stop $s; done
+    pid_stop "$RUN/suricata.pid"; pid_stop "$RUN/inetsim.pid"
+    rm -f "$RUN/mode" "$RUN/intercept" "$RUN/host"
+    status ;;
+  status) status ;;
+  policy)
+    case "$arg" in
+      apply) apply_policy; echo "policy=applied"; cat "$POL/applied.json" >/dev/null ;;
+      check) ensure_policy
+             py compile --policy "$POLICY_FILE" --out "$RUN/policy.check" --gw "$GW" --mitm-port "$MITM_PORT" >/dev/null \
+               && echo "policy=valid"; rm -rf "$RUN/policy.check" ;;
+      *) die "policy apply|check" ;;
+    esac ;;
+  hits)       hits ;;
+  mode)       need_up; set_mode "$arg"; echo "mode=$arg" ;;
+  intercept)  need_up; set_intercept "$arg"; echo "intercept=$arg" ;;
+  hostaccess) need_up; set_host "$arg"; echo "hostaccess=$arg" ;;
+  *) cat <<EOF
+usage: flarevm-egressctl up [on|off] | down | status | hits
+       policy apply|check      (compile \$DATA/policy.json and load it atomically)
+       mode open|cut | intercept on|off | hostaccess open|closed
+EOF
+     exit 2 ;;
+esac

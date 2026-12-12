@@ -26,6 +26,17 @@ Goals, and how each is met:
 
 ### Residual risks (be honest about these)
 
+- **Allowed traffic is real internet access.** With a policy default of `allow` (profile
+  `internet`) or allow rules, a sample reaches those destinations (through NAT, logged and captured;
+  LAN/private ranges are always dropped). A new policy starts `isolated` (default drop). `mode cut`
+  is the kill switch.
+- **The sudoers rule lets the server's user change the egress firewall without a password.** The
+  helper only accepts validated arguments, and the policy file is validated and compiled as root by
+  a root-owned copy of `fwpolicy.py`; it can express nothing the baseline forbids (LAN, IPv6, …).
+- **Name rules depend on visibility.** Names are enforced in DNS, TLS SNI and HTTP Host. Encrypted
+  ClientHello or DNS over HTTPS to an allowed resolver hide names; a drop default blocks the latter
+  unless that resolver is allowed.
+
 - **Hash checks run on the VM.** A sample that hooks `Get-FileHash` or PowerShell itself can lie. The
   manifest raises the bar; the snapshot revert is the real trust anchor. Revert before trusting results.
 - **The staging window is not zero.** Between `Move-Item` and `-File` execution a very fast local
