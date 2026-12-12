@@ -8,7 +8,7 @@
 An [MCP](https://modelcontextprotocol.io/) server that lets an AI agent (Claude Code or any MCP
 client) drive an **isolated, air-gapped [FlareVM](https://github.com/mandiant/flare-vm)** from a
 Linux analyst host. Static triage, detonation with monitoring, unpacking, debugging, Frida and IDA
-Pro — 61 tools behind one interface, with the malware never leaving the VM.
+Pro — 66 tools behind one interface, with the malware never leaving the VM.
 
 ```
 Claude / MCP client ──stdio──▶ flarevm-mcp (Kali) ──WinRM 5985──▶ FlareVM (Windows, no network)
@@ -47,7 +47,7 @@ All settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## MCP capabilities
 
-- **61 tools** — connection & transfer, static analysis, monitoring & detonation, FakeNet, controlled internet egress with pcap export,
+- **66 tools** — connection & transfer, static analysis, monitoring & detonation, FakeNet, a firewalled network gateway (drop / reject / simulate / allow, Suricata inline, pcap export),
   memory/injection scanning, unpacking, x64dbg/WinDbg, Frida, IDA Pro, and composite workflows.
 - **5 prompts** — `triage_unknown_sample`, `behavioral_analysis`, `unpack_workflow`,
   `injection_hunt`, `persistence_audit_report`.

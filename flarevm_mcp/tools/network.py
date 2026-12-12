@@ -1,7 +1,9 @@
 """Network tools (migrated from the 1.1.0 monolith)."""
 import asyncio
+import os
 
-from ..registry import tool
+from .. import config as mcp_config, egress
+from ..registry import ToolError, tool
 from ..winrm_client import run_ps_async
 from ..guest import resolve_tool_path
 from ..guest import launch_gui_app
@@ -104,6 +106,16 @@ Write-Output "Monitoring completed at $(Get-Date)"
     category='network',
 )
 async def _handle_fakenet_start(args):
+    # FakeNet passes some traffic through on purpose (svchost/System, management ports). On top of the
+    # egress gateway that traffic would reach the real internet, so the two never run together.
+    if os.path.isfile(mcp_config.EGRESS_CTL):
+        try:
+            st = await egress.status()
+        except ToolError:
+            st = {}
+        if st.get("state") == "up":
+            raise ToolError("The egress gateway is up: FakeNet would run on top of a real route. Run egress_stop "
+                            "first, or use egress_start(profile='simulated') for simulation behind the gateway.")
     extra = args.get("extra_excluded_ports", "")
     excluded = [5985, 5986, 445, 139, 13337]
     if extra:

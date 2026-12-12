@@ -8,7 +8,7 @@ from .registry import specs
 
 CATEGORY_TITLES = {
     "system": "Connection & file transfer", "static": "Static analysis", "dynamic": "Dynamic analysis: process & registry",
-    "network": "Dynamic analysis: network", "egress": "Controlled internet egress (via the analyst host)", "debuggers": "Debuggers & GUI launchers", "frida": "Frida instrumentation",
+    "network": "Dynamic analysis: network", "egress": "Controlled network for the VM (via the analyst host)", "firewall": "Egress firewall policy", "debuggers": "Debuggers & GUI launchers", "frida": "Frida instrumentation",
     "injection": "Injection & unpacking", "ida": "IDA Pro proxy", "playbooks": "Composite playbooks",
     "integrity": "Integrity & availability",
 }

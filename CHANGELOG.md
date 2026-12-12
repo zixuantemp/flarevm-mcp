@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — 2026-12-12 (egress firewall)
+
+### Added
+- **Egress firewall**: `fw_policy`, `fw_rule`, `fw_default`, `fw_test`, `fw_hits`. One policy
+  (`flarevm_mcp/fwpolicy.py`, stdlib only) shared by the MCP server, the mitmproxy addon and a
+  root-owned copy the helper compiles with; rules drop / reject / simulate / allow by CIDR, domain
+  (DNS, TLS SNI, HTTP Host), proto and ports; precedence drop/reject > simulate > allow > default.
+- **Suricata 8 inline** (NFQ, fail closed) on every VM packet, with name rules compiled from the
+  policy; **INetSim** on the gateway and fake HTTP(S) answers in mitmproxy for `simulate`.
+- `egress_start(profile=isolated|simulated|internet|keep)`; a new policy starts isolated.
+
+### Changed
+- `egress_rule` keeps only the live switches (`mode open|cut`, `intercept`, `hostaccess`);
+  addresses and domains are firewall rules. The `allowlist` mode is gone (use default `drop` + allow rules).
+- `fakenet_start` refuses while the egress gateway is up.
+- The CA is installed whenever egress starts (simulated HTTPS needs it even with intercept off).
+
+Verified live against the VM (scripts and outputs in the design notes): allowed/blocked/simulated
+names and addresses, hard-coded IPs, shared-CDN co-tenants, reject, live default switches, FakeNet
+guard, fail closed, revert, and no packet to simulated destinations on the uplink.
+
 ## Unreleased — 2026-12-12 (controlled egress)
 
 ### Added

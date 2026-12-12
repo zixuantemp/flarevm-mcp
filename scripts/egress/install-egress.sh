@@ -11,15 +11,21 @@ USER_=${2:-${SUDO_USER:-kali}}
 id "$USER_" >/dev/null
 SRC=$(cd "$(dirname "$0")" && pwd)
 
-for t in nft iptables dnsmasq mitmweb tcpdump conntrack mergecap editcap tshark capinfos; do
-  command -v $t >/dev/null || echo "WARNING: $t not found (apt install nftables dnsmasq mitmproxy tcpdump conntrack tshark)"
+for t in nft iptables dnsmasq mitmweb tcpdump conntrack suricata suricatasc inetsim mergecap editcap tshark capinfos; do
+  command -v $t >/dev/null || echo "WARNING: $t not found (apt install nftables dnsmasq mitmproxy tcpdump conntrack suricata inetsim tshark)"
 done
+python3 -c "import yaml" 2>/dev/null || echo "WARNING: python3-yaml missing (needed to generate the Suricata config)"
+# Suricata and INetSim are started on demand by the helper; their distro services would compete for
+# the queue / the gateway's ports.
+for s in suricata inetsim; do systemctl is-enabled $s >/dev/null 2>&1 && systemctl disable --now $s || true; done
 # dnsmasq is started on demand by the helper; the distro service would grab port 53 on every interface.
 systemctl is-enabled dnsmasq >/dev/null 2>&1 && systemctl disable --now dnsmasq || true
 
 install -o root -g root -m 0755 "$SRC/flarevm-egressctl" /usr/local/sbin/flarevm-egressctl
 install -d -o root -g root -m 0755 /usr/local/share/flarevm-egress
 install -o root -g root -m 0644 "$SRC/egress_addon.py" /usr/local/share/flarevm-egress/egress_addon.py
+# The policy compiler runs as root from this root-owned copy (python3 -I); the repo copy is never executed by root.
+install -o root -g root -m 0644 "$SRC/../../flarevm_mcp/fwpolicy.py" /usr/local/share/flarevm-egress/fwpolicy.py
 
 if [ ! -e /etc/flarevm-egress.conf ]; then
   cat > /etc/flarevm-egress.conf <<EOF
@@ -33,6 +39,8 @@ IN=          # VM-facing interface
 OUT=         # internet-facing interface
 DATA=        # default ~RUNAS/Desktop/analysis/flarevm-egress
 # MITM_PORT=18080  WEB_PORT=8082  UPSTREAM_DNS="1.1.1.1 8.8.8.8"
+# INETSIM=yes                       simulated non-HTTP services (needs the inetsim package)
+# EXTRA_RULES="/path/et.rules"      extra Suricata rule files, e.g. ET Open (adds ~500 MB, ~20 s start)
 # PCAP_RING_MB=100 PCAP_RING_FILES=50 EXCLUDE_PORTS="5985 5986"
 EOF
   chmod 0644 /etc/flarevm-egress.conf

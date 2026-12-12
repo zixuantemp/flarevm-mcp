@@ -5,13 +5,14 @@ filtered (nftables), logged, captured (pcap ring) and HTTP(S) is transparently i
 (mitmweb, with TLS decryption via an installed CA). See scripts/egress/ and
 docs/CONFIGURATION.md ("Controlled egress").
 """
+import asyncio
 import base64
 import datetime as _dt
 import hashlib
 import os
 import ssl
 
-from .. import egress
+from .. import egress, fwpolicy
 from ..psquote import ps_quote
 from ..registry import ToolError, tool
 from ..transfer import run_ps_script
@@ -107,32 +108,45 @@ Remove-Item $marker -Force -ErrorAction SilentlyContinue
 
 @tool(
     'egress_start',
-    description='Give the VM CONTROLLED internet access through the analyst host. Host side: nftables '
-                '(private/LAN ranges, IPv6, QUIC, DoT and unsolicited inbound always dropped; every new '
-                'connection and drop logged), DNS via dnsmasq (logged, sinkhole list), TCP 80/443 through '
-                'mitmweb (TLS decrypted, interceptable in the web UI, flows saved) and a full pcap ring. VM side: '
-                'default route + DNS to the host and the mitmproxy CA in LocalMachine\\Root (ActiveStore only, '
-                'reverted by egress_stop). A detonated sample WILL reach the internet in mode open: use '
-                'allowlist/cut to restrict. Refuses while FakeNet is active.',
+    description='Bring up the controlled, firewalled network for the VM through the analyst host. Always: '
+                'private/LAN ranges, IPv6, QUIC, DoT and unsolicited inbound dropped; every packet through '
+                'Suricata inline (fail closed: if it stops, the VM is offline); DNS via dnsmasq; full pcap. '
+                'The firewall policy (fw_* tools) decides each new connection: drop, reject, simulate (fake '
+                'services: mitmweb for HTTP(S), INetSim for the rest) or allow (real internet). profile sets the '
+                'policy default: isolated=drop, simulated=simulate, internet=allow, keep=leave as stored (a new '
+                'policy starts as isolated). With profile internet a detonated sample WILL reach the internet. '
+                'VM side: route + DNS to the host and the mitmproxy CA (ActiveStore only, reverted by '
+                'egress_stop). Refuses while FakeNet is active.',
     schema={'type': 'object',
-            'properties': {'mode': {'type': 'string', 'enum': ['open', 'allowlist', 'cut'], 'default': 'open',
-                                    'description': 'open = any public address; allowlist = only egress_rule allow '
-                                                   'entries; cut = nothing leaves (kill switch)'},
+            'properties': {'profile': {'type': 'string', 'enum': ['keep', 'isolated', 'simulated', 'internet'],
+                                       'default': 'keep'},
                            'intercept': {'type': 'boolean', 'default': True,
-                                         'description': 'Route TCP 80/443 through mitmproxy (TLS decryption)'},
+                                         'description': 'Also route ALLOWED TCP 80/443 through mitmproxy (TLS '
+                                                        'decryption, interactive). Simulated HTTP(S) always is.'},
                            'configure_vm': {'type': 'boolean', 'default': True,
                                             'description': 'Also set route/DNS/CA on the VM'}},
             'required': []},
-    timeout=180,
+    timeout=300,
     category='egress',
 )
 async def _handle_egress_start(args):
-    mode = args.get("mode", "open")
+    profile = args.get("profile", "keep")
     intercept = "on" if args.get("intercept", True) else "off"
-    st = await egress.ctl("up", mode, intercept)
-    result = {"host": egress.parse_kv(st["_raw"])}
+    pre = await egress.status()
+    pol = egress.read_policy(pre)
+    if profile != "keep":
+        pol["default"] = fwpolicy.PROFILES[profile]
+    egress.write_policy(pre, fwpolicy.public_policy(pol))
+    st = await egress.ctl("up", intercept)
+    result = {"host": egress.parse_kv(st["_raw"]),
+              "policy": {"default": pol["default"], "rules": len(pol["rules"])}}
     if args.get("configure_vm", True):
-        ca_b64, thumb = _ca(st) if intercept == "on" else (None, None)
+        ca_b64, thumb = None, None
+        for _ in range(10):          # mitmproxy writes its CA on first start
+            ca_b64, thumb = _ca(st)
+            if ca_b64:
+                break
+            await asyncio.sleep(0.5)
         script = vm_setup_script(st["vm"], st["gateway"], ca_b64, thumb)
         out, err, code = await run_ps_script(script, timeout=90, script_name="mcp_egress_setup")
         vm_lines = [ln for ln in out.splitlines() if ln.strip()]
@@ -141,9 +155,9 @@ async def _handle_egress_start(args):
             await egress.ctl("down")
             raise ToolError("VM setup failed, egress brought down again:\n" + "\n".join(result["vm"]))
         result["warnings"] = [ln for ln in vm_lines if ln.startswith("EGRESS_WARN")]
-    result["next"] = ("mitmweb UI {} (password in {}); egress_logs / egress_export_pcap to review; "
-                      "egress_rule mode cut = kill switch; egress_stop when done".format(
-                          st.get("mitm_ui"), st.get("mitm_password_file")))
+    result["next"] = ("fw_rule / fw_policy to change what passes; fw_test to check a destination; fw_hits for "
+                      "rule counters; mitmweb UI {} (password in {}); egress_rule mode cut = kill switch; "
+                      "egress_stop when done".format(st.get("mitm_ui"), st.get("mitm_password_file")))
     return result
 
 
@@ -170,8 +184,8 @@ async def _handle_egress_stop(args):
 
 @tool(
     'egress_status',
-    description='State of the egress gateway (mode, intercept, services, block/allow lists, mitmweb UI) plus '
-                'counters of logged connections, drops, DNS queries and HTTP flows.',
+    description='State of the egress gateway (mode, intercept, services incl. Suricata and INetSim, the applied '
+                'firewall policy, mitmweb UI) plus counters of logged connections, drops, DNS queries and HTTP flows.',
     schema={'type': 'object', 'properties': {}, 'required': []},
     timeout=60,
     category='egress',
@@ -179,6 +193,9 @@ async def _handle_egress_stop(args):
 async def _handle_egress_status(args):
     st = await egress.status()
     res = _public(st)
+    applied = egress.applied_policy(st)
+    if applied:
+        res["policy"] = {"default": applied["policy"]["default"], "rules": len(applied["policy"]["rules"])}
     if st.get("data") and os.path.isdir(st["data"]):
         res["counters"] = egress.log_counts(st["data"])
     return res
@@ -186,13 +203,12 @@ async def _handle_egress_status(args):
 
 @tool(
     'egress_rule',
-    description='Change egress policy live: block/unblock or allow/disallow an IPv4 address or CIDR, '
-                'blockdomain/unblockdomain (DNS sinkhole + HTTP 403 in the proxy, subdomains included), '
-                'mode open|allowlist|cut (cut also kills open connections), intercept on|off, '
-                'hostaccess open|closed (VM -> analyst-host services other than DNS).',
+    description='Live switches: mode open|cut (cut = kill switch, overrides the firewall policy and also kills '
+                'open connections), intercept on|off (allowed 80/443 through mitmproxy), hostaccess open|closed '
+                '(VM -> analyst-host services other than DNS). Destinations are managed with fw_rule.',
     schema={'type': 'object',
             'properties': {'action': {'type': 'string', 'enum': list(egress.RULE_ACTIONS)},
-                           'value': {'type': 'string', 'description': 'IP/CIDR, domain, or the new setting'}},
+                           'value': {'type': 'string', 'description': 'The new setting'}},
             'required': ['action', 'value']},
     timeout=60,
     untrusted=False,

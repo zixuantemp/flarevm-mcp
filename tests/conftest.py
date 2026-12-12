@@ -55,3 +55,43 @@ def run():
     def _run(coro):
         return asyncio.run(coro)
     return _run
+
+
+# ── egress / firewall: a fake root helper ──────────────────────────────────────
+HELPER_STATUS = ("state=up\nvm=10.0.0.9\ngateway=10.0.0.1\nvm_iface=eth1\nout_iface=eth0\nmode=open\n"
+          "intercept=on\nhostaccess=closed\ndata={data}\npcap_session={data}/logs/pcap/s1\n"
+          "mitm_ui=http://127.0.0.1:8082\nmitm_password_file={data}/mitm/web_password\n"
+          "mitm_ca={data}/mitm/none.pem\npolicy_file={data}/policy.json\npolicy_applied={data}/applied.json\n"
+          "suricata_eve={data}/logs/suricata/eve.json\n")
+
+
+
+@pytest.fixture
+def helper(monkeypatch, tmp_path):
+    """Replace the subprocess seam; records argv, answers like the root helper."""
+    ctl = tmp_path / "flarevm-egressctl"
+    ctl.write_text("#!/bin/sh\n")
+    data = tmp_path / "egress"
+    (data / "logs" / "pcap" / "s1").mkdir(parents=True)
+    monkeypatch.setattr(config, "EGRESS_CTL", str(ctl))
+    monkeypatch.setattr(config, "EGRESS_SUDO", True)
+    monkeypatch.setattr(config, "ALLOWED_DOWNLOAD_ROOTS", [str(tmp_path)])
+    calls = []
+    from flarevm_mcp import egress, transfer
+    real_exec = egress._exec
+
+    async def fake_exec(argv, timeout):
+        if argv[0] != "sudo":
+            return await real_exec(argv, timeout)  # mergecap/editcap/tshark run for real
+        calls.append(argv)
+        return 0, HELPER_STATUS.format(data=data), ""
+
+    monkeypatch.setattr(egress, "_exec", fake_exec)
+    staged = []
+
+    async def fake_put(local, name):  # run_ps_script stages long scripts over SMB
+        staged.append(open(local, encoding="utf-8").read())
+    monkeypatch.setattr(transfer, "smb_put", fake_put)
+    return {"calls": calls, "data": data, "staged": staged}
+
+

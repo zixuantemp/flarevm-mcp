@@ -10,56 +10,76 @@ import asyncio
 import collections
 import datetime as _dt
 import glob
-import ipaddress
+import ipaddress  # noqa: F401
+import json
 import os
 import re
 import shutil
 import tempfile
 
-from . import config
+from . import config, fwpolicy
 from .registry import ToolError
 from .transfer import check_local_path, sha256_file
 
-MODES = ("open", "allowlist", "cut")
-RULE_ACTIONS = ("block", "unblock", "allow", "disallow", "blockdomain", "unblockdomain",
-                "mode", "intercept", "hostaccess")
-_LABEL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}$")
+MODES = ("open", "cut")
+RULE_ACTIONS = ("mode", "intercept", "hostaccess")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-LOG_FILES = {"conn": "conn.log", "dns": "dns.log", "http": "http.jsonl"}
+LOG_FILES = {"conn": "conn.log", "dns": "dns.log", "http": "http.jsonl", "ids": "suricata/eve.json"}
 
 
 # ── argument validation (the helper validates again as root) ─────────────────
-def valid_cidr(value):
-    try:
-        net = ipaddress.ip_network(str(value).strip(), strict=False)
-    except ValueError:
-        raise ToolError("not an IPv4 address/CIDR: {!r}".format(value)) from None
-    if net.version != 4:
-        raise ToolError("only IPv4 is supported (IPv6 from the VM is always dropped)")
-    return str(net) if net.prefixlen != 32 else str(net.network_address)
-
-
-def valid_domain(value):
-    v = str(value).strip().lower()
-    v = v[:-1] if v.endswith(".") else v
-    if not (0 < len(v) <= 253 and all(_LABEL_RE.match(label) for label in v.split("."))):
-        raise ToolError("not a domain name: {!r}".format(value))
-    return v
-
-
 def rule_args(action, value):
+    """Live switches only; destinations are firewall-policy rules (fw_rule)."""
     if action not in RULE_ACTIONS:
-        raise ToolError("action must be one of {}".format(", ".join(RULE_ACTIONS)))
-    if value is None or str(value).strip() == "":
-        raise ToolError("value is required for action {}".format(action))
-    if action in ("block", "unblock", "allow", "disallow"):
-        return [action, valid_cidr(value)]
-    if action in ("blockdomain", "unblockdomain"):
-        return [action, valid_domain(value)]
+        raise ToolError("action must be one of {} (IP/domain rules are managed with fw_rule)".format(
+            ", ".join(RULE_ACTIONS)))
     allowed = {"mode": MODES, "intercept": ("on", "off"), "hostaccess": ("open", "closed")}[action]
     if value not in allowed:
         raise ToolError("{} must be one of {}".format(action, ", ".join(allowed)))
     return [action, value]
+
+
+# ── firewall policy file (owned by the server's user; compiled and applied by the root helper) ──
+def read_policy(st):
+    """The stored policy, normalised; the safe default (drop everything) if none was written yet."""
+    path = st.get("policy_file")
+    if not path or not os.path.isfile(path):
+        return fwpolicy.normalize_policy({"default": "drop", "rules": []})
+    try:
+        with open(path, encoding="utf-8") as f:
+            return fwpolicy.normalize_policy(json.load(f))
+    except (ValueError, fwpolicy.PolicyError) as exc:
+        raise ToolError("stored policy {} is invalid: {}".format(path, exc)) from None
+
+
+def write_policy(st, policy):
+    """Validate and atomically write the policy file (0600). Returns the normalised policy."""
+    path = st.get("policy_file")
+    if not path:
+        raise ToolError("helper did not report a policy_file; re-run install-egress.sh")
+    norm = fwpolicy.normalize_policy(policy)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".policy-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(fwpolicy.public_policy(norm), f, indent=1)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return norm
+
+
+def applied_policy(st):
+    """What the helper last compiled and loaded (None when never applied)."""
+    path = st.get("policy_applied")
+    if not path or not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 # ── privileged helper ────────────────────────────────────────────────────────
