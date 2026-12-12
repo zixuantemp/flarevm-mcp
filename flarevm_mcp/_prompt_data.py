@@ -10,7 +10,7 @@ PROMPT_DEFS = [
     },
     {
         "name": "behavioral_analysis",
-        "description": "Detonation walkthrough with FakeNet, ProcMon, and Regshot.",
+        "description": "Detonation walkthrough with a chosen network (FakeNet or the firewalled gateway), ProcMon, and Regshot.",
         "arguments": [
             {"name": "sample_path", "description": "Path to sample on Kali host", "required": True},
             {"name": "duration", "description": "Detonation duration (seconds)", "required": False},
@@ -59,13 +59,17 @@ def _prompt_body(name: str, args: dict) -> str:
             "Workflow:\n"
             "1. `check_connection` and confirm FlareVM snapshot is clean.\n"
             "2. `upload_file` to `C:\\temp\\sample.bin`.\n"
-            "3. Start collectors:\n"
-            "   - `fakenet_start` with the default config.\n"
+            "3. Choose the sample's network, then start collectors:\n"
+            "   - either `fakenet_start` (fakes inside the VM),\n"
+            "   - or the gateway: `egress_start(profile=\"simulated\")` (or \"isolated\"; \"internet\" only if "
+            "the sample is meant to reach the real internet), refined with `fw_rule`. Never both.\n"
             "   - `procmon_start` with filter on the sample's PID.\n"
-            "   - `regshot_baseline` for registry comparison.\n"
+            "   - `regshot_snapshot(action=\"first\")` for registry comparison.\n"
             "4. `execute_with_monitoring` to detonate the sample for {dur}s.\n"
-            "5. Stop collectors: `procmon_stop`, `fakenet_stop`, `regshot_compare`.\n"
-            "6. `download_file` artifacts (PCAP, PML, regshot diff) to Kali.\n"
+            "5. Stop collectors: `procmon_stop`, `regshot_snapshot(action=\"second\")` then `(action=\"compare\")`, and `fakenet_stop` or (gateway) "
+            "`egress_logs` + `fw_hits` + `egress_export_pcap`, then `egress_stop`.\n"
+            "6. `download_file` artifacts (PML, regshot diff, FakeNet PCAP) to Kali; the gateway's pcap "
+            "is already on Kali.\n"
             "7. Summarize: network IOCs, persistence, file/registry mutations, child processes.\n"
         ).format(path=sample, dur=duration)
     if name == "unpack_workflow":

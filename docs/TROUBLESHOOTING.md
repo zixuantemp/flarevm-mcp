@@ -64,6 +64,49 @@ for it; confirm on the VM with `Get-NetRoute -DestinationPrefix 0.0.0.0/0` and
 `ICMP host unreachable` from the VM to itself means the ARP entry is missing. Also confirm
 FakeNet was started *before* detonation.
 
+## Network gateway and firewall (`egress_*`, `fw_*`)
+
+**`Egress helper not installed` / `a password is required`** — run
+`sudo scripts/egress/install-egress.sh <VM-IP>` once (it installs the helper and its sudoers rule),
+and again after updating the repo.
+
+**`egress_start` fails with "Suricata did not reach 'Engine started'"** — read
+`<data>/logs/suricata/suricata.log`. Large extra rule sets (`EXTRA_RULES`, e.g. ET Open) take about
+20 s to load. Nothing is forwarded until Suricata is up.
+
+**The VM has no network at all while egress is up** — check in this order: `egress_status`
+(`svc_suricata` must be `running`: the gateway fails closed, so if Suricata stopped the VM is
+offline; `mode` must be `open`, `cut` is the kill switch), then `fw_test` for the destination
+(a new policy starts `isolated`, i.e. default drop), then `egress_logs(source="conn")` for the
+`FLAREVM FW <rule> <action>` line that decided it.
+
+**An allowed HTTPS site fails from the VM (curl exit 77, "certificate" errors) with `intercept`
+off** — Windows fetches root certificates it lacks from `ctldl.windowsupdate.com` (Application log,
+CAPI2 events 4100/4101). Under a drop or simulate default that fetch is blocked and the failure is
+cached for a while. Keep `intercept` on, allow `ctldl.windowsupdate.com`, or import the roots into
+the clean snapshot while online (`certutil -generateSSTFromWU roots.sst`).
+
+**`curl.exe` on the VM fails with exit 35 through the proxy** — Schannel's revocation check fails
+on mitmproxy's certificates (they have no revocation endpoint). Use `--ssl-no-revoke`, or PowerShell
+`Invoke-WebRequest`. Samples using the normal Windows stack are not affected.
+
+**A name rule seems ignored** — the VM may still have the old answer cached (the `fw_*` tools flush
+the VM's DNS cache when they apply a change; samples that cache in-process do not see that), the
+sample may use DNS over HTTPS to an allowed resolver, or the name is only in an encrypted
+ClientHello. `fw_test` shows the decision; `egress_logs(source="ids")` shows what Suricata saw.
+
+**Traffic goes to an unexpected private address and is dropped** — look for a proxy configured on
+the VM (`[Environment]::GetEnvironmentVariable('HTTP_PROXY','Machine')`, `netsh winhttp show proxy`).
+Clients that honour a proxy connect to it instead of the destination; the gateway always drops
+private addresses.
+
+**`fw_hits` shows 0 for a rule that matched earlier** — the per-rule counters restart whenever the
+policy is re-applied.
+
+**`fakenet_start` refuses with "The egress gateway is up"** — by design: FakeNet passes some
+traffic through on purpose, which would reach the real internet behind the gateway. `egress_stop`
+first, or use `egress_start(profile="simulated")` for simulation behind the gateway.
+
 ## "Tool not found" on the VM
 
 The binary is missing or at a different path. Read `flarevm://tools/inventory` for a live

@@ -16,7 +16,8 @@
 - IDA Pro + the [IDA MCP plugin](https://github.com/mandiant/ida-pro-mcp) only if you use the
   `ida_*` tools
 - **No default gateway and no DNS.** The VM must be air-gapped; the server never needs it to
-  reach anything but the analyst host.
+  reach anything but the analyst host. The optional network gateway (below) adds a route and DNS
+  only while `egress_start` is active, in memory only, and `egress_stop` removes them.
 
 ## Install
 
@@ -52,6 +53,19 @@ docker run -i --rm --env-file .env ghcr.io/zixuantemp/flarevm-mcp
 # or:  -e FLAREVM_HOST=192.168.167.10 -e FLAREVM_USER=xtemp -e FLAREVM_PASSWORD=…
 ```
 There is no keyring inside the container, so pass `FLAREVM_PASSWORD` explicitly.
+
+### Optional: the firewalled network gateway
+
+Only needed for the `egress_*` / `fw_*` tools (giving samples a controlled network through the
+analyst host). It needs root once to install a helper and a single-command sudoers rule:
+
+```bash
+sudo apt install nftables dnsmasq mitmproxy tcpdump conntrack tshark suricata inetsim python3-yaml
+sudo scripts/egress/install-egress.sh <VM-IP> [user]
+```
+
+Re-run the installer after updating the repo. What it installs and why:
+[CONFIGURATION.md → Controlled network and firewall](CONFIGURATION.md#controlled-network-and-firewall-through-the-analyst-host).
 
 ## Prepare the VM by hand (if you skipped `flarevm_setup.py`)
 

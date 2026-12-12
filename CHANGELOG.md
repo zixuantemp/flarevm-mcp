@@ -17,6 +17,15 @@
 - `fakenet_start` refuses while the egress gateway is up.
 - The CA is installed whenever egress starts (simulated HTTPS needs it even with intercept off).
 
+### Documentation
+- README (network options table, diagram), USAGE (network ground rules, gateway workflow),
+  INSTALLATION (optional gateway install), CONFIGURATION (lab network → gateway), TROUBLESHOOTING
+  (new gateway/firewall section), SECURITY (operational rule), the `behavioral_analysis` prompt,
+  the cheatsheet and tools-reference resources, and the incident-response skill now cover the
+  gateway and firewall. The cheatsheet and skill named a `tshark_capture` tool that does not exist;
+  it is `wireshark_capture`. Likewise `regshot_baseline` / `regshot_compare` in the prompt and
+  cheatsheet are `regshot_snapshot` with `action` first / second / compare.
+
 Verified live against the VM (scripts and outputs in the design notes): allowed/blocked/simulated
 names and addresses, hard-coded IPs, shared-CDN co-tenants, reject, live default switches, FakeNet
 guard, fail closed, revert, and no packet to simulated destinations on the uplink.

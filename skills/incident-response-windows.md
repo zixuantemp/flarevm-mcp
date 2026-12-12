@@ -16,7 +16,9 @@ When the user asks to investigate a Windows machine for compromise, drive the `f
    - Suspicious parent-child relationships (e.g. `winword.exe` -> `powershell.exe`).
    - Processes running from user-writable paths.
 4. **Injection sweep** — `flarevm.injection_scan_all` (Hollows Hunter + per-PID PE-sieve).
-5. **Network capture** — `flarevm.tshark_capture` for 60s to spot beaconing.
+5. **Network capture** — `flarevm.wireshark_capture` (tshark on the VM) for 60s to spot beaconing,
+   or, if the VM is behind the gateway, `flarevm.egress_logs` and `flarevm.egress_export_pcap`
+   (captured on the analyst host, out of the sample's reach).
 6. **Artifact extraction** — `flarevm.download_file` for any suspicious binaries; triage them with `die_analyze` + `yara_scan`.
 7. Produce an IR report: indicators by host, recommended containment (kill PIDs, remove persistence, block IOCs).
 

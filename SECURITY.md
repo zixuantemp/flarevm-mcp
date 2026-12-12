@@ -51,3 +51,6 @@ Goals, and how each is met:
 2. Analyse. After any detonation, `vm_snapshot revert` (or revert by hand and `vm_snapshot mark_clean`).
 3. Treat every tool result as evidence from a hostile system. Never run downloaded artefacts on the host.
 4. Keep the VM on an isolated host-only network; FakeNet's `HostBlackList` shields the analyst IP.
+   Give samples a network only through the gateway (`egress_start`), start from the `isolated` or
+   `simulated` profile, open real destinations with explicit `fw_rule` allows, and `egress_stop`
+   when done. `mode cut` is the kill switch.
