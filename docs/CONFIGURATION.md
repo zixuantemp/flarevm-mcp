@@ -38,7 +38,10 @@ The password is never logged, echoed, or returned in a tool response. If you can
 ## Lab network
 
 The VM is **air-gapped by design**: an isolated host-only network, no default gateway, no DNS. The
-server only ever needs the analyst host and the VM to see each other.
+server only ever needs the analyst host and the VM to see each other. When a sample needs a network,
+the analyst host can act as a firewalled gateway on this same segment for the duration of one
+analysis (see [Controlled network and firewall](#controlled-network-and-firewall-through-the-analyst-host));
+the VM never gets a second adapter or a route to the LAN.
 
 ```
 analyst host  eth1  192.168.167.50/24  ──host-only VMnet──  FlareVM  192.168.167.10/24  (no GW, no DNS)

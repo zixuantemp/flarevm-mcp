@@ -10,7 +10,7 @@ CHEATSHEET_TEXT = """# FlareVM MCP Cheatsheet
 ## Detonation
 - fakenet_start / fakenet_stop
 - procmon_start / procmon_stop
-- regshot_baseline / regshot_compare
+- regshot_snapshot action=first / second / compare
 - execute_with_monitoring
 
 ## Unpacking
@@ -30,8 +30,12 @@ CHEATSHEET_TEXT = """# FlareVM MCP Cheatsheet
 - list_services
 
 ## Network
-- tshark_capture (PCAP capture)
-- fakenet_start (DNS+HTTP+HTTPS sinkhole)
+- wireshark_capture (tshark PCAP on the VM)
+- fakenet_start / fakenet_stop (fakes inside the VM)
+- egress_start profile=isolated|simulated|internet (firewalled gateway on the analyst host)
+- fw_rule / fw_policy / fw_default (drop, reject, simulate or allow per destination)
+- fw_test (dry run), fw_hits, egress_logs (conn, dns, http, ids)
+- egress_export_pcap (pcapng with TLS keys), egress_rule mode=cut (kill switch), egress_stop
 
 ## Tool flags
 - die: -j (JSON output), -d (deep)
@@ -81,6 +85,17 @@ TOOLS_REFERENCE_TEXT = """# FlareVM Tool Reference
 | NirCmd | C:\\Tools\\nircmd.exe | GUI automation |
 | x64dbg | C:\\ProgramData\\chocolatey\\bin\\x64dbg.exe | Debugger |
 | TShark | C:\\ProgramData\\chocolatey\\bin\\tshark.exe | CLI Wireshark |
+
+## Analyst-host network gateway (egress_* / fw_* tools)
+
+| Component | Role |
+|-----------|------|
+| nftables | Baseline (LAN, IPv6, QUIC, DoT always dropped) and the per-connection firewall policy |
+| Suricata 8 | Inline on every VM packet (fail closed); TLS SNI / HTTP Host rules; eve.json |
+| dnsmasq | All VM DNS: NXDOMAIN, fake address or real answer per rule |
+| mitmweb | Fake HTTP(S) answers for simulate; optional decryption and interactive interception |
+| INetSim | Fake SMTP/POP3/FTP/IRC/NTP/... and a catch-all for other ports |
+| tcpdump | Full pcap of the VM; egress_export_pcap |
 """
 
 

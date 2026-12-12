@@ -10,8 +10,13 @@ agent calls tools. The reference for every tool is [TOOLS.md](TOOLS.md).
    sample has run.
 3. **Stage files under `C:\temp\`** on the VM. `upload_file` basenames paths there; use
    double backslashes in JSON (`"C:\\temp\\sample.exe"`).
-4. **Network-aware samples need FakeNet.** Start it *before* detonating; stop it afterwards to
-   collect logs. Without it the sample's `connect()` simply fails and looks benign.
+4. **Network-aware samples need a network, chosen before detonation.** Offline, the sample's
+   `connect()` simply fails and it can look benign. Either start FakeNet (fakes inside the VM) or
+   the gateway on the analyst host (`egress_start` with profile `isolated`, `simulated` or
+   `internet`, refined with `fw_rule`). Never both: each refuses while the other is active.
+5. **Only use profile `internet` (or allow rules) when the sample is meant to reach the real
+   internet.** A new firewall policy starts `isolated`; `egress_rule(action="mode", value="cut")`
+   is the kill switch; `egress_stop` reverts the VM.
 
 ## Typical workflows
 
@@ -24,6 +29,15 @@ agent calls tools. The reference for every tool is [TOOLS.md](TOOLS.md).
 `Start-Process` for noisy samples — ProcMon caps at 10 k events) → `procmon_stop` →
 `procmon_export_csv` → `regshot_snapshot` compare → `fakenet_stop` → `download_file`.
 `behavioral_full` chains the common case.
+
+**Detonation behind the firewalled gateway**
+`fw_policy` / `fw_rule` (for example: simulate by default, allow one C2 domain, reject SMB) →
+`egress_start(profile="simulated")` → `fw_test` to confirm a destination's fate → detonate with
+`execute_with_monitoring` → `egress_logs` (`conn`, `dns`, `http`, `ids`) and `fw_hits` →
+`egress_export_pcap` (pcapng with TLS keys embedded; Wireshark shows HTTPS decrypted) →
+`egress_stop`. The mitmweb UI on the analyst host (`127.0.0.1:8082`) lets you inspect, edit, drop
+or replay intercepted HTTP(S) live. Details:
+[CONFIGURATION.md → Controlled network and firewall](CONFIGURATION.md#controlled-network-and-firewall-through-the-analyst-host).
 
 **Packed sample**
 `unpack_detect_and_try` (UPX and heuristics) → if that fails, `x64dbg_load` + `x64dbg_run_script`

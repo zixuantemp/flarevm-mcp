@@ -23,6 +23,21 @@ Complete listing of every tool the MCP server invokes, with paths and purpose.
 | **TShark** | `C:\ProgramData\chocolatey\bin\tshark.exe` | CLI Wireshark; capture and dissect PCAP. |
 | **Regshot** | (PowerShell-based snapshot) | Diff registry before/after detonation. |
 
+## Analyst-host network gateway
+
+Not on the VM: the `egress_*` / `fw_*` tools run these on the analyst host, installed by
+`scripts/egress/install-egress.sh` and started on demand by the root helper
+`/usr/local/sbin/flarevm-egressctl`.
+
+| Component | Where | What it does |
+|-----------|-------|--------------|
+| **nftables** | table `inet flarevm` | Baseline (LAN, IPv6, QUIC, DoT, unsolicited inbound always dropped) and the per-connection policy chain. |
+| **Suricata 8** | inline via NFQ, runs as the server's user | Inspects every VM packet, fails closed; enforces names by TLS SNI / HTTP Host; `logs/suricata/eve.json`. |
+| **dnsmasq** | gateway `:53` | All VM DNS: NXDOMAIN, a fake `198.18.0.1`, or the real answer per rule. |
+| **mitmweb** | gateway `:18080`, UI `127.0.0.1:8082` | Fake HTTP(S) answers for `simulate`; optional decryption and interactive interception. |
+| **INetSim** | gateway, standard ports + catch-all on 1 | Fake SMTP, POP3, FTP, IRC, NTP, … for `simulate`. |
+| **tcpdump** | VM-facing interface | Full rotating pcap of the VM (WinRM excluded); `egress_export_pcap`. |
+
 ## Memory / injection
 
 | Tool | Path | What it does |

@@ -14,11 +14,12 @@ yara_scan C:\temp\sample.bin --rules C:\Tools\yara\rules
 ```
 fakenet_start
 procmon_start --filter pid=<PID>
-regshot_baseline
+regshot_snapshot action=first
 execute_with_monitoring C:\temp\sample.bin --timeout 60
 procmon_stop
 fakenet_stop
-regshot_compare
+regshot_snapshot action=second
+regshot_snapshot action=compare
 ```
 
 ## Unpacking
@@ -45,8 +46,16 @@ list_services --filter unsigned
 
 ## Network
 ```
-tshark_capture --interface 0 --duration 60 --output C:\temp\out.pcap
-fakenet_start --config <inline JSON>
+wireshark_capture action=start duration=60 output_path=C:\temp\out.pcap   # tshark on the VM
+fakenet_start / fakenet_stop                                               # fakes inside the VM
+egress_start profile=simulated|isolated|internet                           # firewalled gateway on Kali
+fw_rule op=add action=allow to=["c2.example.com"] proto=tcp ports=[443]
+fw_rule op=add action=reject proto=tcp ports=[445,3389]
+fw_test name=c2.example.com port=443                                       # dry run
+egress_logs source=conn|dns|http|ids
+egress_export_pcap since_minutes=15                                        # pcapng + TLS keys
+egress_rule action=mode value=cut                                          # kill switch
+egress_stop                                                                # revert the VM
 ```
 
 ## .NET decompilation
@@ -83,5 +92,6 @@ ctf\{.*?\}
 
 ## Safety reminders
 - Always snapshot the FlareVM before detonation.
-- Run FakeNet to keep traffic off the analyst host.
+- Pick the network before detonating: offline, FakeNet, or the gateway (`isolated` / `simulated`);
+  use `internet` or allow rules only when the sample is meant to reach the real internet.
 - Never copy a sample out of `C:\temp` unencrypted.

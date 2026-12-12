@@ -1,7 +1,7 @@
 # FlareVM MCP Server
 
 [![CI](https://github.com/zixuantemp/flarevm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/zixuantemp/flarevm-mcp/actions/workflows/ci.yml)
-[![Tools](https://img.shields.io/badge/MCP%20tools-52-blue)](docs/TOOLS.md)
+[![Tools](https://img.shields.io/badge/MCP%20tools-66-blue)](docs/TOOLS.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-brightgreen)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
@@ -11,9 +11,13 @@ Linux analyst host. Static triage, detonation with monitoring, unpacking, debugg
 Pro — 66 tools behind one interface, with the malware never leaving the VM.
 
 ```
-Claude / MCP client ──stdio──▶ flarevm-mcp (Kali) ──WinRM 5985──▶ FlareVM (Windows, no network)
+Claude / MCP client ──stdio──▶ flarevm-mcp (Kali) ──WinRM 5985──▶ FlareVM (Windows, offline by default)
                                         └──SMB KaliShare──▶  files > 8 KB
                                         └──HTTP JSON-RPC───▶  IDA :13337 · WinDbg :13338 (VM-local)
+
+Optional, per analysis (egress_start):
+FlareVM ──default route──▶ Kali gateway: nftables firewall · Suricata inline · dnsmasq · mitmweb · INetSim
+                                        └──▶ per connection: drop · reject · simulate (fakes) · allow (real internet)
 ```
 
 ## Quick start
@@ -38,9 +42,9 @@ All settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 | Doc | What it covers |
 |-----|----------------|
 | [docs/INSTALLATION.md](docs/INSTALLATION.md) | Requirements, install paths (setup script · pip · Docker), preparing the VM, registering the MCP client, verifying |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable, `.env`, credentials, lab-network layout, FakeNet host protection, controlled egress |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Every environment variable, `.env`, credentials, lab-network layout, FakeNet host protection, the firewalled network gateway |
 | [docs/USAGE.md](docs/USAGE.md) | Analysis workflows, the bundled prompts / resources / skills, safety rules |
-| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 52 MCP tools |
+| [docs/TOOLS.md](docs/TOOLS.md) | Reference for all 66 MCP tools |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptoms → causes → fixes |
 | [resources/tools-reference.md](resources/tools-reference.md) | The Windows binaries the tools call on the VM, and their paths |
 | [SECURITY.md](SECURITY.md) | Threat model, credential handling, reporting a vulnerability |
@@ -56,13 +60,33 @@ All settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 - **3 Claude Code skills** in [`skills/`](skills/) — `triage-malware-sample`,
   `incident-response-windows`, `automated-unpacking`.
 
+## Network for samples
+
+The VM is offline by default. When a sample needs a network, pick one per analysis:
+
+| Option | How | What the sample sees |
+|--------|-----|----------------------|
+| Offline | nothing to do | every connection fails |
+| FakeNet on the VM | `fakenet_start` / `fakenet_stop` | fake services answered inside the VM |
+| Gateway, `isolated` | `egress_start(profile="isolated")` | nothing leaves, but every attempt is logged and captured on Kali |
+| Gateway, `simulated` | `egress_start(profile="simulated")` | fake DNS/HTTP(S)/SMTP/FTP/… answered on Kali, out of the sample's reach |
+| Gateway, `internet` | `egress_start(profile="internet")` | real internet through NAT; decrypted, logged and captured |
+
+With the gateway, `fw_rule` mixes these per destination (for example: allow one C2 domain, simulate
+everything else, reject SMB), `fw_test` dry-runs a destination, `egress_export_pcap` exports the
+traffic as pcapng with TLS keys embedded, and `egress_stop` reverts the VM. The LAN, IPv6, QUIC and
+DNS-over-TLS are always blocked, and if the inline Suricata stops, the VM is offline (fail closed).
+FakeNet and the gateway never run together. Setup and details:
+[CONFIGURATION.md → Controlled network and firewall](docs/CONFIGURATION.md#controlled-network-and-firewall-through-the-analyst-host).
+
 ## Security in one paragraph
 
 The analyst host is trusted and never executes samples; the VM is hostile and assumed compromised
 after any detonation — snapshot before, revert after. WinRM uses NTLM (message-level encryption,
 no Basic auth) over HTTP, or HTTPS with certificate validation if you configure a listener; either
 way the VM sits on an isolated host-only network and port 5985/5986 must never be exposed beyond
-it. FakeNet's `HostBlackList` shields the analyst host's own control traffic. Every value sent to
+it. FakeNet's `HostBlackList` shields the analyst host's own control traffic; the optional gateway
+starts isolated, never routes to the LAN, and fails closed. Every value sent to
 the VM is quoted, every result is hash-checked or wrapped as untrusted, and tampered tool binaries
 are refused. Full model: [SECURITY.md](SECURITY.md).
 
