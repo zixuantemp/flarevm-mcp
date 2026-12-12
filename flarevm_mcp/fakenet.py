@@ -34,6 +34,17 @@ DivertTraffic: Yes
 # NetworkMode belongs to [Diverter] in FakeNet-NG 3.x; placing it under
 # [FakeNet] makes the diverter abort with "You must configure a NetworkMode".
 NetworkMode: SingleHost
+# Without RedirectAllTraffic the diverter logs outbound SYNs to foreign IPs but
+# never rewrites them to the local listeners, so every connect times out.
+RedirectAllTraffic: Yes
+DumpPackets: Yes
+DumpPacketsFilePrefix: packets
+# Gateway/DNS are set up (and restored) by fakenet_start/fakenet_stop. FakeNet
+# only undoes its own changes on a clean exit, and fakenet_stop kills it.
+FixGateway: No
+FixDNS: No
+ModifyLocalDNS: No
+StopDNSService: No
 # PRIMARY SHIELD: never intercept traffic to/from analyst host
 HostBlackList: {kali_ip}
 # Process exclusions (WinRM/SMB host processes)

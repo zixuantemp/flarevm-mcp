@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — 2026-10-30 (FakeNet TCP diversion fix)
+
+### Fixed
+- **FakeNet never diverted TCP.** Two independent causes, both verified with FakeNet's own pcap/console:
+  - The dead default route's next hop never answers ARP, so Windows dropped every SYN with a local
+    ICMP host-unreachable before WinDivert saw it. `fakenet_start` now also pins a permanent ARP entry
+    for the fake gateway (`02-00-5E-FA-CE-01`; frames die on the host-only switch if FakeNet is down).
+  - The generated config lacked `RedirectAllTraffic: Yes`, so SYNs to foreign IPs were logged but
+    never rewritten to the local listeners.
+- `fakenet_start` no longer adds a **persistent** route (`route -p`); a stale one survived into
+  snapshots. Route, ARP entry and DNS (pointed at the VM if unset) are ActiveStore-only, recorded in
+  `C:\temp\mcp_netstate_fakenet.txt`, and reverted by `fakenet_stop`.
+- Generated config sets `FixGateway/FixDNS/ModifyLocalDNS/StopDNSService: No` (FakeNet only undoes
+  these on clean exit; `fakenet_stop` kills it) and `DumpPackets: Yes`.
+- `fakenet_stop` now finds the pcap: the 32-bit FakeNet build's System32 CWD is redirected to
+  `C:\Windows\SysWOW64`. Network revert runs as a separate call, since one combined script exceeded
+  cmd's 8191-char limit under `-EncodedCommand`.
+
 ## 1.2.0 — 2026-08-28 (hardening release)
 
 Threat model: a sample running on FlareVM must not be able to compromise the

@@ -62,9 +62,14 @@ VM never intercepts the server's own WinRM/SMB traffic. That IP is determined as
 3. else the local address the analyst host would route to `FLAREVM_HOST`;
 4. else the tool fails rather than write an unsafe config.
 
-FakeNet-NG only diverts *routed* traffic. Because the VM has no gateway, `fakenet_start` adds an
-idempotent dead default route derived from the VM's own address (`x.x.x.1`) so outbound
-connections reach the diverter, and removes nothing you configured yourself.
+FakeNet-NG only diverts packets the Windows stack actually emits. Because the VM has no gateway,
+`fakenet_start` adds a dead default route derived from the VM's own address (`x.x.x.1`). It also
+adds a **permanent ARP entry** for that gateway with a fake MAC (`02-00-5E-FA-CE-01`): without it
+the gateway never resolves, and Windows drops every SYN with a local ICMP host-unreachable before
+the diverter sees it. DNS is pointed at the VM itself if none is set. All three changes go in
+ActiveStore only, are recorded in `C:\temp\mcp_netstate_fakenet.txt`, and are reverted by
+`fakenet_stop`. Nothing you configured yourself is touched. The generated config sets
+`RedirectAllTraffic: Yes`; without it SYNs to foreign IPs are logged but never redirected.
 
 ## Hardening settings (1.2.0)
 

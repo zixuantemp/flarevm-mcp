@@ -127,49 +127,62 @@ async def _handle_fakenet_start(args):
     except Exception:
         kali_ip = None
 
-    # ── Option C: idempotent default-gateway + DNS self-heal ──────────────────
-    # FakeNet-NG 3.5 requires a default route for its WFP diverter to classify
-    # traffic as "external". Without one it prints "No gateways configured" and
-    # only intercepts localhost traffic. We add a fake next-hop derived from the
-    # VM's own IP (replace last octet with .1 — works for any /8–/30 setup).
-    # The fake GW doesn't need to be reachable; FakeNet's kernel hook fires first.
-    # Both ActiveStore (immediate) and persistent via `route -p` (survives
-    # reboot/snapshot restore).
+    # ── Network pre-flight: dead gateway + static ARP + DNS ───────────────────
+    # FakeNet-NG's WinDivert hook only sees packets the stack actually emits.
+    # On the air-gapped VM a dead default route is not enough: the next hop
+    # never answers ARP, so Windows drops the SYN and answers itself with ICMP
+    # host-unreachable before the diverter sees it (verified 2026-10-30 with
+    # FakeNet's own pcap). So we also pin a permanent neighbour entry with a
+    # fake locally-administered MAC; with FakeNet down those frames die on the
+    # host-only switch. DNS is pointed at the VM itself so FakeNet's DNS
+    # listener answers. Everything goes in ActiveStore only (gone on reboot),
+    # and what we added is recorded in a marker file that fakenet_stop reverts.
     ps_gw = r"""
-# Use the existing default gateway if one already exists; otherwise derive one
-# from the VM's primary IPv4 address (replace last octet with .1).
-$existingGw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-               Sort-Object RouteMetric | Select-Object -First 1).NextHop
-if ($existingGw -and $existingGw -ne '0.0.0.0') {
-    # A real (or previously-added) gateway already routes external traffic.
-    Write-Output "GW_OK: default route already present via $existingGw — no change needed"
-} else {
-    # Derive fake gateway from the VM's primary non-loopback IPv4 address.
-    $vmIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-             Where-Object { $_.IPAddress -notmatch '^127\.' -and $_.PrefixOrigin -ne 'WellKnown' } |
-             Sort-Object InterfaceIndex | Select-Object -First 1).IPAddress
-    if (-not $vmIp) {
-        Write-Output "GW_WARN: could not determine VM IP — FakeNet may only intercept local traffic"
-    } else {
-        $octets = $vmIp -split '\.'
-        $gw = "$($octets[0]).$($octets[1]).$($octets[2]).1"
-        $ifIdx = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } |
-                  Sort-Object InterfaceIndex | Select-Object -First 1).InterfaceIndex
-        New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $ifIdx -NextHop $gw `
-            -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
-        & route -p add 0.0.0.0 mask 0.0.0.0 $gw metric 1 | Out-Null
-        # Verify
-        $check = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                  Where-Object { $_.NextHop -eq $gw } | Select-Object -First 1)
-        if ($check) {
-            Write-Output "GW_ADDED: fake gateway $gw derived from VM IP $vmIp (active + persistent)"
-        } else {
-            Write-Output "GW_WARN: could not add default route via $gw — FakeNet may only intercept local traffic"
-        }
-    }
+$marker = 'C:\temp\mcp_netstate_fakenet.txt'
+$fakeMac = '02-00-5E-FA-CE-01'
+New-Item -ItemType Directory -Path 'C:\temp' -Force | Out-Null
+$added = @()
+$vmAddr = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+          Where-Object { $_.IPAddress -notmatch '^(127|169\.254)\.' -and $_.PrefixOrigin -ne 'WellKnown' } |
+          Sort-Object InterfaceIndex | Select-Object -First 1
+if (-not $vmAddr) {
+    Write-Output "GW_WARN: could not determine VM IP — FakeNet may only intercept local traffic"
+    return
 }
+$vmIp = $vmAddr.IPAddress; $ifIdx = $vmAddr.InterfaceIndex
+$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+         Where-Object { $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric | Select-Object -First 1
+if ($route) {
+    $gw = $route.NextHop; $ifIdx = $route.InterfaceIndex
+    $msg = "GW_OK: default route already present via $gw"
+} else {
+    $octets = $vmIp -split '\.'
+    $gw = "$($octets[0]).$($octets[1]).$($octets[2]).1"
+    New-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $ifIdx -NextHop $gw `
+        -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+    $added += "route|$ifIdx|$gw"
+    $msg = "GW_ADDED: fake gateway $gw derived from VM IP $vmIp"
+}
+$n = Get-NetNeighbor -InterfaceIndex $ifIdx -IPAddress $gw -ErrorAction SilentlyContinue
+if (-not $n -or $n.State -in @('Unreachable', 'Incomplete')) {
+    Remove-NetNeighbor -InterfaceIndex $ifIdx -IPAddress $gw -Confirm:$false -ErrorAction SilentlyContinue
+    New-NetNeighbor -InterfaceIndex $ifIdx -IPAddress $gw -LinkLayerAddress $fakeMac `
+        -State Permanent -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Out-Null
+    $added += "neighbor|$ifIdx|$gw"
+    $msg += ", static ARP $gw -> $fakeMac"
+}
+$dns = (Get-DnsClientServerAddress -InterfaceIndex $ifIdx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+if (-not $dns) {
+    Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ServerAddresses $vmIp -ErrorAction SilentlyContinue
+    $added += "dns|$ifIdx|"
+    $msg += ", DNS -> $vmIp"
+}
+$added | Add-Content -Path $marker -Encoding ASCII
+$ok = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -eq $gw }
+if ($ok) { Write-Output $msg }
+else { Write-Output "GW_WARN: could not add default route via $gw — FakeNet may only intercept local traffic" }
 """
-    gw_out, gw_err, _ = await run_ps_async(ps_gw, timeout=20)
+    gw_out, gw_err, _ = await run_ps_async(ps_gw, timeout=30)
     gw_status = gw_out.strip().split("\n")[0].strip()
 
     config = generate_fakenet_config(kali_ip=kali_ip, excluded_ports=excluded)
@@ -236,10 +249,11 @@ Write-Output "=== FakeNet-NG Stopped ==="
 Write-Output ""
 
 # FakeNet-NG writes a packet capture (packets_*.pcap) and HTTP POST dumps to
-# its working directory. Launched via Task Scheduler that CWD is System32, so
-# sweep the likely locations for artifacts from the last 15 minutes.
+# its working directory. Launched via Task Scheduler that CWD is System32, which
+# WOW64 redirects to SysWOW64 for the 32-bit FakeNet 3.5 build, so sweep the
+# likely locations for artifacts from the last 15 minutes.
 $cutoff = (Get-Date).AddMinutes(-15)
-$searchDirs = @("C:\temp\fakenet_logs", "C:\temp", "C:\Windows\System32",
+$searchDirs = @("C:\temp\fakenet_logs", "C:\temp", "C:\Windows\SysWOW64", "C:\Windows\System32",
                 "C:\Tools\fakenet\fakenet3.5",
                 "$env:LOCALAPPDATA\FakeNet-NG",
                 "$env:USERPROFILE\Desktop")
@@ -264,14 +278,39 @@ if ($artifacts) {
     Write-Output "No FakeNet capture artifacts found in the last 15 min."
     Write-Output "Tip: FakeNet writes packets_*.pcap to its working directory (often"
     Write-Output "C:\Tools\fakenet\fakenet3.5\ or C:\Windows\System32 when run via Task Scheduler)."
-    Write-Output "DNS interception is confirmed working; PCAP capture requires the WFP"
-    Write-Output "diverter to log traffic from an interactive-session process, not WinRM session 0."
+    Write-Output "If TCP was never diverted, check that fakenet_start reported a static ARP entry"
+    Write-Output "for the gateway: without one Windows drops the SYN before the diverter sees it."
 }
 """
     stdout, stderr, code = await run_ps_async(ps, timeout=60)
     result = stdout
     if stderr:
         result += "\n--- Warnings ---\n" + stderr
+
+    # Revert only the route / ARP entry / DNS that fakenet_start recorded as
+    # added. Separate call: pywinrm sends -EncodedCommand (UTF-16 base64), and
+    # one combined script overflows cmd's 8191-char command line.
+    ps_revert = r"""
+$marker = 'C:\temp\mcp_netstate_fakenet.txt'
+if (Test-Path $marker) {
+    foreach ($line in Get-Content $marker) {
+        $kind, $ifIdx, $gw = $line -split '\|'
+        switch ($kind) {
+            'route'    { Remove-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex $ifIdx -NextHop $gw `
+                             -Confirm:$false -ErrorAction SilentlyContinue }
+            'neighbor' { Remove-NetNeighbor -InterfaceIndex $ifIdx -IPAddress $gw -Confirm:$false `
+                             -ErrorAction SilentlyContinue }
+            'dns'      { Set-DnsClientServerAddress -InterfaceIndex $ifIdx -ResetServerAddresses `
+                             -ErrorAction SilentlyContinue }
+        }
+        Write-Output "Network reverted: $line"
+    }
+    Remove-Item $marker -Force -ErrorAction SilentlyContinue
+}
+"""
+    rv_out, _, _ = await run_ps_async(ps_revert, timeout=30)
+    if rv_out.strip():
+        result += "\n" + rv_out
     return _text(result)
 
 
